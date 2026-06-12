@@ -366,6 +366,7 @@ def init_db():
                 quantity REAL NOT NULL DEFAULT 1,
                 unit_price REAL NOT NULL DEFAULT 0,
                 purchase_price REAL NOT NULL DEFAULT 0,
+                stock_deducted REAL NOT NULL DEFAULT 0,
                 notes TEXT DEFAULT '',
                 position INTEGER NOT NULL DEFAULT 0
             );
@@ -440,9 +441,24 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 number TEXT NOT NULL,
                 supplier TEXT NOT NULL,
+                supplier_nip TEXT DEFAULT '',
                 issued_at TEXT NOT NULL,
+                due_at TEXT,
                 net REAL NOT NULL,
+                vat REAL NOT NULL DEFAULT 23,
+                currency TEXT NOT NULL DEFAULT 'PLN',
+                notes TEXT DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'Zaksięgowana'
+            );
+            CREATE TABLE IF NOT EXISTS purchase_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                purchase_id INTEGER NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
+                sku TEXT NOT NULL,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'Inne',
+                quantity REAL NOT NULL,
+                unit_price REAL NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -519,6 +535,19 @@ def init_db():
         order_item_columns = {row[1] for row in db.execute("PRAGMA table_info(order_items)")}
         if "purchase_price" not in order_item_columns:
             db.execute("ALTER TABLE order_items ADD COLUMN purchase_price REAL NOT NULL DEFAULT 0")
+        if "stock_deducted" not in order_item_columns:
+            db.execute("ALTER TABLE order_items ADD COLUMN stock_deducted REAL NOT NULL DEFAULT 0")
+        purchase_columns = {row[1] for row in db.execute("PRAGMA table_info(purchases)")}
+        purchase_migrations = {
+            "supplier_nip": "TEXT DEFAULT ''",
+            "due_at": "TEXT",
+            "vat": "REAL NOT NULL DEFAULT 23",
+            "currency": "TEXT NOT NULL DEFAULT 'PLN'",
+            "notes": "TEXT DEFAULT ''",
+        }
+        for column, definition in purchase_migrations.items():
+            if column not in purchase_columns:
+                db.execute(f"ALTER TABLE purchases ADD COLUMN {column} {definition}")
         db.execute("""UPDATE order_items
                       SET purchase_price=COALESCE((SELECT purchase_price FROM inventory WHERE inventory.sku=order_items.sku),0)
                       WHERE kind='part' AND purchase_price=0 AND TRIM(sku)<>''""")
@@ -650,6 +679,63 @@ def joined_orders(db, where="", params=()):
         LEFT JOIN employees e ON e.id=o.employee_id
         {where} ORDER BY CASE o.status WHEN 'Pilne' THEN 0 ELSE 1 END, o.due_at, o.id DESC
     """, params)
+
+
+def calendar_events(db, day, employee_id=None, active_orders_only=False):
+    appointment_sql = """
+        SELECT a.id,a.title,a.starts_at,a.ends_at,a.status,a.notes,a.employee_id,
+               c.name client_name,c.phone,v.registration,v.make,v.model,
+               e.name employee_name,e.color employee_color,'appointment' source,NULL order_id,'Wizyta' event_kind
+        FROM appointments a
+        JOIN clients c ON c.id=a.client_id
+        JOIN vehicles v ON v.id=a.vehicle_id
+        LEFT JOIN employees e ON e.id=a.employee_id
+        WHERE substr(a.starts_at,1,10)=?
+    """
+    appointment_params = [day]
+    if employee_id is not None:
+        appointment_sql += " AND a.employee_id=?"
+        appointment_params.append(employee_id)
+    events = rows(db, appointment_sql, appointment_params)
+
+    order_conditions = ["substr(event_at,1,10)=?"]
+    order_params = [day]
+    if employee_id is not None:
+        order_conditions.append("o.employee_id=?")
+        order_params.append(employee_id)
+    if active_orders_only:
+        placeholders = ",".join("?" for _ in ACTIVE_WORKER_STATUSES)
+        order_conditions.append(f"o.status IN ({placeholders})")
+        order_params.extend(ACTIVE_WORKER_STATUSES)
+    order_where = " AND ".join(order_conditions)
+    order_base = """
+        SELECT event_id id,event_title title,event_at starts_at,event_at ends_at,o.status,'' notes,o.employee_id,
+               c.name client_name,c.phone,v.registration,v.make,v.model,
+               e.name employee_name,e.color employee_color,'order' source,o.id order_id,'' event_kind
+        FROM orders o
+        JOIN clients c ON c.id=o.client_id
+        JOIN vehicles v ON v.id=o.vehicle_id
+        LEFT JOIN employees e ON e.id=o.employee_id
+    """
+    for event_kind, column, prefix in (
+        ("Planowane zakończenie", "due_at", "Planowane zakończenie"),
+        ("Wydanie pojazdu", "released_at", "Wydanie pojazdu"),
+    ):
+        sql = f"""
+            WITH order_events AS (
+                SELECT 'order-'||id||'-{column}' event_id,
+                       '{prefix}: '||number||' · '||title event_title,
+                       {column} event_at,id
+                FROM orders WHERE {column} IS NOT NULL AND TRIM({column})<>''
+            )
+            {order_base}
+            JOIN order_events oe ON oe.id=o.id
+            WHERE {order_where}
+        """
+        for event in rows(db, sql, order_params):
+            event["event_kind"] = event_kind
+            events.append(event)
+    return sorted(events, key=lambda item: (item.get("starts_at") or "", str(item.get("id"))))
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -1088,11 +1174,7 @@ class Handler(SimpleHTTPRequestHandler):
                 revenue = db.execute("SELECT COALESCE(SUM(net * (1 + vat/100)),0) FROM invoices WHERE issued_at=?", (today,)).fetchone()[0]
                 overdue = db.execute("SELECT COALESCE(SUM(net * (1 + vat/100)),0) FROM invoices WHERE status='Po terminie'").fetchone()[0]
                 low = db.execute("SELECT COUNT(*) FROM inventory WHERE quantity-reserved <= min_quantity").fetchone()[0]
-                appointments = rows(db, """
-                    SELECT a.*, c.name client_name, v.registration, v.make, v.model, e.name employee_name, e.color employee_color
-                    FROM appointments a JOIN clients c ON c.id=a.client_id JOIN vehicles v ON v.id=a.vehicle_id
-                    LEFT JOIN employees e ON e.id=a.employee_id WHERE substr(starts_at,1,10)=? ORDER BY starts_at
-                """, (today,))
+                appointments = calendar_events(db, today)
                 recent = joined_orders(db, "WHERE substr(o.created_at,1,10) >= date('now','-14 day')")[:6]
                 statuses = rows(db, "SELECT status label, COUNT(*) value FROM orders GROUP BY status ORDER BY value DESC")
                 return self.json_response({"kpis": {"active": active, "ready": ready, "revenue": revenue, "overdue": overdue, "low_stock": low}, "appointments": appointments, "orders": recent, "statuses": statuses})
@@ -1181,17 +1263,12 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.json_response(client)
             if path == "/api/appointments":
                 day = query.get("date", [str(date.today())])[0]
-                appointment_sql = """
-                    SELECT a.*, c.name client_name, c.phone, v.registration, v.make, v.model, e.name employee_name, e.color employee_color
-                    FROM appointments a JOIN clients c ON c.id=a.client_id JOIN vehicles v ON v.id=a.vehicle_id
-                    LEFT JOIN employees e ON e.id=a.employee_id WHERE substr(starts_at,1,10)=?
-                """
-                appointment_params = [day]
-                if user["role"] == ROLE_WORKER:
-                    appointment_sql += " AND a.employee_id=?"
-                    appointment_params.append(user["employee_id"])
-                appointment_sql += " ORDER BY starts_at"
-                data = rows(db, appointment_sql, appointment_params)
+                try:
+                    date.fromisoformat(day)
+                except ValueError:
+                    return self.json_response({"error": "Nieprawidłowa data terminarza"}, 400)
+                employee_id = user["employee_id"] if user["role"] == ROLE_WORKER else None
+                data = calendar_events(db, day, employee_id, user["role"] == ROLE_WORKER)
                 return self.json_response(data)
             if path == "/api/inventory":
                 if user["role"] == ROLE_WORKER:
@@ -1205,11 +1282,31 @@ class Handler(SimpleHTTPRequestHandler):
                 """))
             if path == "/api/invoices":
                 return self.json_response(rows(db, """
-                    SELECT i.*, c.name client_name, ROUND(i.net*(1+i.vat/100),2) gross
-                    FROM invoices i JOIN clients c ON c.id=i.client_id ORDER BY issued_at DESC, i.id DESC
+                    SELECT i.*, c.name client_name,c.company client_company,c.nip client_nip,c.phone client_phone,c.email client_email,
+                           o.number order_number,ROUND(i.net*(1+i.vat/100),2) gross
+                    FROM invoices i JOIN clients c ON c.id=i.client_id LEFT JOIN orders o ON o.id=i.order_id
+                    ORDER BY issued_at DESC, i.id DESC
                 """))
+            if path.startswith("/api/invoices/"):
+                invoice_id = int(path.rsplit("/", 1)[1])
+                result = rows(db, """
+                    SELECT i.*,c.name client_name,c.company client_company,c.nip client_nip,c.phone client_phone,c.email client_email,
+                           o.number order_number,o.title order_title,ROUND(i.net*(1+i.vat/100),2) gross
+                    FROM invoices i JOIN clients c ON c.id=i.client_id LEFT JOIN orders o ON o.id=i.order_id WHERE i.id=?
+                """, (invoice_id,))
+                return self.json_response(result[0] if result else {"error": "Nie znaleziono dokumentu"}, 200 if result else 404)
             if path == "/api/purchases":
-                return self.json_response(rows(db, "SELECT * FROM purchases ORDER BY issued_at DESC, id DESC"))
+                return self.json_response(rows(db, """SELECT p.*,ROUND(p.net*(1+p.vat/100),2) gross,
+                    COALESCE(SUM(pi.quantity),0) item_quantity FROM purchases p
+                    LEFT JOIN purchase_items pi ON pi.purchase_id=p.id GROUP BY p.id ORDER BY issued_at DESC,p.id DESC"""))
+            if path.startswith("/api/purchases/"):
+                purchase_id = int(path.rsplit("/", 1)[1])
+                purchase = db.execute("SELECT *,ROUND(net*(1+vat/100),2) gross FROM purchases WHERE id=?", (purchase_id,)).fetchone()
+                if not purchase:
+                    return self.json_response({"error": "Nie znaleziono zakupu"}, 404)
+                result = dict(purchase)
+                result["items"] = rows(db, "SELECT * FROM purchase_items WHERE purchase_id=? ORDER BY position,id", (purchase_id,))
+                return self.json_response(result)
             if path == "/api/messages":
                 return self.json_response(rows(db, "SELECT m.*, c.name client_name FROM messages m JOIN clients c ON c.id=m.client_id ORDER BY sent_at DESC"))
             if path == "/api/reports":
@@ -1399,6 +1496,84 @@ class Handler(SimpleHTTPRequestHandler):
                         data["client_id"], data["vehicle_id"], data.get("employee_id") or None, data["title"], data["starts_at"], data["ends_at"], "Potwierdzona", data.get("notes", "")
                     ))
                     return self.commit_response(db, {"id": cur.lastrowid, "message": "Wizyta została zaplanowana"}, 201)
+                if path == "/api/invoices":
+                    client_id = int(data["client_id"])
+                    if not db.execute("SELECT 1 FROM clients WHERE id=?", (client_id,)).fetchone():
+                        raise ValueError("Nie znaleziono klienta")
+                    order_id = int(data["order_id"]) if data.get("order_id") else None
+                    order = None
+                    if order_id:
+                        order = db.execute("SELECT client_id,labor_net+parts_net net FROM orders WHERE id=?", (order_id,)).fetchone()
+                        if not order or order["client_id"] != client_id:
+                            raise ValueError("Wybrane zlecenie nie należy do klienta")
+                    issued_at = str(data.get("issued_at") or date.today())[:10]
+                    due_at = str(data.get("due_at") or issued_at)[:10]
+                    date.fromisoformat(issued_at)
+                    date.fromisoformat(due_at)
+                    kind = str(data.get("kind") or "FV").strip()
+                    if kind not in {"FV", "Paragon", "Pro forma"}:
+                        raise ValueError("Nieprawidłowy typ dokumentu")
+                    number = str(data.get("number") or "").strip()
+                    if not number:
+                        count = db.execute("SELECT COUNT(*) FROM invoices WHERE substr(issued_at,1,7)=?", (issued_at[:7],)).fetchone()[0] + 1
+                        number = f"{kind.replace(' ', '').upper()}/{issued_at[:4]}/{issued_at[5:7]}/{count:03d}"
+                    net = float(data.get("net") if data.get("net") not in (None, "") else (order["net"] if order else 0))
+                    vat = float(data.get("vat") or 0)
+                    if net < 0 or not 0 <= vat <= 100:
+                        raise ValueError("Kwota i VAT muszą być prawidłowe")
+                    cur = db.execute("""INSERT INTO invoices(number,client_id,order_id,kind,issued_at,due_at,net,vat,status,currency)
+                                      VALUES(?,?,?,?,?,?,?,?,?,?)""", (
+                        number,client_id,order_id,kind,issued_at,due_at,net,vat,
+                        str(data.get("status") or "Do zapłaty"),str(data.get("currency") or "PLN"),
+                    ))
+                    return self.commit_response(db, {"id": cur.lastrowid, "number": number, "message": "Dokument sprzedaży został wystawiony"}, 201)
+                if path == "/api/purchases":
+                    number = str(data.get("number") or "").strip()
+                    supplier = re.sub(r"\s+", " ", str(data.get("supplier") or "").strip())
+                    issued_at = str(data.get("issued_at") or date.today())[:10]
+                    due_at = str(data.get("due_at") or issued_at)[:10]
+                    date.fromisoformat(issued_at)
+                    date.fromisoformat(due_at)
+                    if not number or not supplier:
+                        raise ValueError("Numer dokumentu i dostawca są wymagane")
+                    if db.execute("SELECT 1 FROM purchases WHERE number=? AND supplier=? COLLATE NOCASE", (number, supplier)).fetchone():
+                        raise ValueError("Taki dokument tego dostawcy jest już zapisany")
+                    vat = float(data.get("vat") or 0)
+                    if not 0 <= vat <= 100:
+                        raise ValueError("Nieprawidłowa stawka VAT")
+                    raw_items = data.get("items")
+                    if not isinstance(raw_items, list) or not raw_items:
+                        raise ValueError("Zakup musi zawierać co najmniej jedną pozycję")
+                    items = []
+                    for position, item in enumerate(raw_items):
+                        sku = str(item.get("sku") or "").strip().upper()
+                        name = re.sub(r"\s+", " ", str(item.get("name") or "").strip())
+                        category = re.sub(r"\s+", " ", str(item.get("category") or "Inne").strip()) or "Inne"
+                        quantity = float(item.get("quantity") or 0)
+                        unit_price = float(item.get("unit_price") or 0)
+                        sale_price = float(item.get("sale_price") or 0)
+                        if not sku or not name or quantity <= 0 or unit_price < 0 or sale_price < 0:
+                            raise ValueError("Każda pozycja zakupu wymaga SKU, nazwy, dodatniej ilości i prawidłowej ceny")
+                        items.append((sku,name,category,quantity,unit_price,sale_price,position))
+                    net = round(sum(item[3] * item[4] for item in items), 2)
+                    cur = db.execute("""INSERT INTO purchases(number,supplier,supplier_nip,issued_at,due_at,net,vat,currency,notes,status)
+                                      VALUES(?,?,?,?,?,?,?,?,?,?)""", (
+                        number,supplier,normalized_nip(data.get("supplier_nip")),issued_at,due_at,net,vat,
+                        str(data.get("currency") or "PLN"),str(data.get("notes") or "").strip(),str(data.get("status") or "Zaksięgowana"),
+                    ))
+                    purchase_id = cur.lastrowid
+                    for sku,name,category,quantity,unit_price,sale_price,position in items:
+                        db.execute("""INSERT INTO purchase_items(purchase_id,sku,name,category,quantity,unit_price,position)
+                                      VALUES(?,?,?,?,?,?,?)""", (purchase_id,sku,name,category,quantity,unit_price,position))
+                        existing = db.execute("SELECT id,sale_price FROM inventory WHERE sku=? COLLATE NOCASE", (sku,)).fetchone()
+                        if existing:
+                            db.execute("""UPDATE inventory SET quantity=quantity+?,name=?,category=?,purchase_price=?,
+                                          sale_price=CASE WHEN ?>0 THEN ? ELSE sale_price END WHERE id=?""",
+                                       (quantity,name,category,unit_price,sale_price,sale_price,existing["id"]))
+                        else:
+                            db.execute("""INSERT INTO inventory(sku,name,category,quantity,purchase_price,sale_price)
+                                          VALUES(?,?,?,?,?,?)""", (sku,name,category,quantity,unit_price,sale_price))
+                    return self.commit_response(db, {"id": purchase_id, "net": net, "message": "Zakup zapisany, a towar przyjęty do magazynu"}, 201)
                 if path == "/api/messages":
                     cur = db.execute("INSERT INTO messages(client_id,phone,body,kind,status,sent_at) VALUES(?,?,?,?,?,?)", (
                         data["client_id"], data["phone"], data["body"], data.get("kind", "Serwis"), "Dostarczono", datetime.now().isoformat(timespec="seconds")
@@ -1552,21 +1727,46 @@ class Handler(SimpleHTTPRequestHandler):
                     if "items" in data and user["role"] != ROLE_WORKER:
                         if not isinstance(data["items"], list):
                             raise ValueError("Pozycje zlecenia mają nieprawidłowy format")
-                        db.execute("DELETE FROM order_items WHERE order_id=?", (order_id,))
+                        old_allocations = {
+                            row["sku"].upper(): float(row["quantity"])
+                            for row in rows(db, """SELECT sku,SUM(stock_deducted) quantity FROM order_items
+                                                   WHERE order_id=? AND kind='part' AND TRIM(sku)<>'' GROUP BY UPPER(sku)""", (order_id,))
+                        }
                         prepared = []
+                        new_allocations = {}
                         for position, item in enumerate(data["items"]):
                             if not str(item.get("name", "")).strip():
                                 continue
                             kind = item.get("kind", "service")
                             if kind not in ("service", "part"):
                                 raise ValueError("Nieprawidłowy typ pozycji")
-                            sku = str(item.get("sku", "")).strip()
+                            sku = str(item.get("sku", "")).strip().upper()
+                            quantity = float(item.get("quantity") or 1)
+                            unit_price = float(item.get("unit_price") or 0)
+                            if quantity <= 0 or unit_price < 0:
+                                raise ValueError("Ilość musi być dodatnia, a cena nie może być ujemna")
                             purchase_price = 0
+                            stock_deducted = 0
                             if kind == "part" and sku:
-                                stock_item = db.execute("SELECT purchase_price FROM inventory WHERE sku=? COLLATE NOCASE", (sku,)).fetchone()
-                                purchase_price = float(stock_item[0]) if stock_item else float(item.get("purchase_price") or 0)
-                            prepared.append((order_id, kind, str(item["name"]).strip(), sku, float(item.get("quantity") or 1), float(item.get("unit_price") or 0), purchase_price, str(item.get("notes", "")).strip(), position))
-                        db.executemany("INSERT INTO order_items(order_id,kind,name,sku,quantity,unit_price,purchase_price,notes,position) VALUES(?,?,?,?,?,?,?,?,?)", prepared)
+                                stock_item = db.execute("SELECT id,quantity,purchase_price FROM inventory WHERE sku=? COLLATE NOCASE", (sku,)).fetchone()
+                                if not stock_item:
+                                    raise ValueError(f"Część o SKU {sku} nie istnieje w magazynie")
+                                purchase_price = float(stock_item["purchase_price"])
+                                stock_deducted = quantity
+                                new_allocations[sku] = new_allocations.get(sku, 0) + quantity
+                            prepared.append((order_id,kind,str(item["name"]).strip(),sku,quantity,unit_price,purchase_price,stock_deducted,str(item.get("notes", "")).strip(),position))
+                        for sku, quantity in new_allocations.items():
+                            stock_item = db.execute("SELECT quantity FROM inventory WHERE sku=? COLLATE NOCASE", (sku,)).fetchone()
+                            available_for_order = float(stock_item["quantity"]) + old_allocations.get(sku, 0)
+                            if quantity > available_for_order + 1e-9:
+                                raise ValueError(f"Za mało części {sku}: dostępne {available_for_order:g}, wymagane {quantity:g}")
+                        for sku, quantity in old_allocations.items():
+                            db.execute("UPDATE inventory SET quantity=quantity+? WHERE sku=? COLLATE NOCASE", (quantity, sku))
+                        db.execute("DELETE FROM order_items WHERE order_id=?", (order_id,))
+                        for sku, quantity in new_allocations.items():
+                            db.execute("UPDATE inventory SET quantity=quantity-? WHERE sku=? COLLATE NOCASE", (quantity, sku))
+                        db.executemany("""INSERT INTO order_items(order_id,kind,name,sku,quantity,unit_price,purchase_price,stock_deducted,notes,position)
+                                          VALUES(?,?,?,?,?,?,?,?,?,?)""", prepared)
                         totals = db.execute("""SELECT
                             COALESCE(SUM(CASE WHEN kind='service' THEN quantity*unit_price ELSE 0 END),0),
                             COALESCE(SUM(CASE WHEN kind='part' THEN quantity*unit_price ELSE 0 END),0)

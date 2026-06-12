@@ -1,6 +1,6 @@
 const app = document.querySelector('#app');
 const modalLayer = document.querySelector('#modal-layer');
-const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, orderDraft: null, currentOrder: null, scannerStream: null, scanContext: null, scannerMonitor: null };
+const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, orderDraft: null, currentOrder: null, salesOrders: [], purchaseInventory: [], scannerStream: null, scanContext: null, scannerMonitor: null };
 
 const api = async (path, options = {}) => {
   const method = options.method || 'GET';
@@ -221,7 +221,7 @@ const quickAction = (action, icon, title, note) => `<button class="quick-action"
 function timeline(items) {
   if (!items.length) return '<div class="empty-state"><strong>Spokojny dzień</strong>Brak wizyt w terminarzu.</div>';
   return `<div class="timeline">${items.map(x => `
-    <article class="timeline-item" style="--item-color:${x.employee_color || '#4778e8'}">
+    <article class="timeline-item ${x.order_id ? 'clickable-row' : ''}" ${x.order_id ? `data-order-id="${x.order_id}" title="Otwórz zlecenie"` : ''} style="--item-color:${x.employee_color || '#4778e8'}">
       <span class="timeline-time mono">${dayTime(x.starts_at)}</span>
       <div><strong>${escapeHtml(x.title)}</strong><small>${escapeHtml(x.registration)} · ${escapeHtml(x.client_name)} · ${escapeHtml(x.employee_name || 'Nieprzypisane')}</small></div>
       ${statusBadge(x.status)}
@@ -278,7 +278,7 @@ async function renderCalendar() {
   app.innerHTML = `
     ${pageHead('Planowanie', state.auth?.role === 'worker' ? 'Mój terminarz' : 'Terminarz zespołu', state.auth?.role === 'worker' ? 'Wizyty i zadania przypisane do Ciebie.' : 'Przeciążeń w grafiku nie trzeba odkrywać po fakcie.', `<button class="secondary-button" id="calendar-today">Dzisiaj</button>${state.auth?.role === 'worker' ? '' : '<button class="primary-button" data-action="appointment">＋ Nowa wizyta</button>'}`)}
     <div class="week-strip">${days.map(d => { const iso=d.toISOString().slice(0,10); return `<button class="day-chip ${iso===day?'active':''}" data-day="${iso}">${d.toLocaleDateString('pl-PL',{weekday:'short'})}<strong>${d.getDate()}</strong></button>`}).join('')}</div>
-    <section class="panel"><header class="panel-header"><div><h2>${base.toLocaleDateString('pl-PL',{weekday:'long',day:'numeric',month:'long'})}</h2><p>${items.length} wizyt · ${state.bootstrap.employees.length} pracowników</p></div></header><div class="panel-body">${timeline(items)}</div></section>`;
+    <section class="panel"><header class="panel-header"><div><h2>${base.toLocaleDateString('pl-PL',{weekday:'long',day:'numeric',month:'long'})}</h2><p>${items.length} zdarzeń · wizyty, zakończenia i wydania pojazdów</p></div></header><div class="panel-body">${timeline(items)}</div></section>`;
 }
 
 async function renderInventory() {
@@ -360,18 +360,117 @@ async function renderTires() {
 const tireCard = x => `<article class="tire-card" data-search="${escapeHtml(`${x.client_name} ${x.registration} ${x.location}`.toLowerCase())}"><div class="tire-visual"><span class="tire-icon">${x.season==='Zimowe'?'❄':'☼'}</span>${statusBadge(x.status)}</div><h3>${escapeHtml(x.brand)} · ${escapeHtml(x.size)}</h3><p>${escapeHtml(x.season)} · ${escapeHtml(x.registration)} · ${escapeHtml(x.make)} ${escapeHtml(x.model)}</p><div class="tread"><div><span>Bieżnik przód</span><strong class="${x.tread_front<4?'warn':''}">${x.tread_front} mm</strong></div><div><span>Bieżnik tył</span><strong class="${x.tread_rear<4?'warn':''}">${x.tread_rear} mm</strong></div></div><div class="location-tag"><span>${escapeHtml(x.client_name)}</span><strong>⌖ ${escapeHtml(x.location)}</strong></div></article>`;
 
 async function renderSales() {
-  const items = await api('/invoices');
+  const [items, orders] = await Promise.all([api('/invoices'), api('/orders')]);
+  state.salesOrders = orders;
   app.innerHTML = `
-    ${pageHead('Finanse', 'Dokumenty sprzedaży', 'Faktury, paragony, płatności i należności w jednym rejestrze.', `<button class="secondary-button">Eksport JPK</button><button class="primary-button">＋ Wystaw dokument</button>`)}
+    ${pageHead('Finanse', 'Dokumenty sprzedaży', 'Faktury, paragony, płatności i należności w jednym rejestrze.', `<button class="primary-button" data-action="invoice">＋ Wystaw dokument</button>`)}
     <div class="kpi-grid">${kpi('Sprzedaż brutto',money(items.reduce((s,x)=>s+x.gross,0)),'↗','green','Widoczne dokumenty')}${kpi('Opłacone',money(items.filter(x=>x.status==='Opłacona').reduce((s,x)=>s+x.gross,0)),'✓','blue','Rozliczone')}${kpi('Do zapłaty',money(items.filter(x=>x.status==='Do zapłaty').reduce((s,x)=>s+x.gross,0)),'◷','yellow','W terminie')}${kpi('Po terminie',money(items.filter(x=>x.status==='Po terminie').reduce((s,x)=>s+x.gross,0)),'!','red','Wymaga kontaktu')}${kpi('Dokumenty',items.length,'▧','orange','FV i paragony')}</div>
     <section class="panel"><div class="table-wrap">${financeTable(items)}</div></section>`;
 }
 
-function financeTable(items) { return `<table><thead><tr><th>Dokument</th><th>Kontrahent</th><th>Wystawiono</th><th>Termin</th><th>Status</th><th>Netto</th><th>Brutto</th></tr></thead><tbody>${items.map(x=>`<tr><td><span class="cell-title mono">${escapeHtml(x.number)}</span><span class="cell-subtitle">${escapeHtml(x.kind)} · ${escapeHtml(x.currency)}</span></td><td>${escapeHtml(x.client_name)}</td><td>${shortDate(x.issued_at)}</td><td>${shortDate(x.due_at)}</td><td>${statusBadge(x.status)}</td><td>${money(x.net,x.currency)}</td><td class="amount">${money(x.gross,x.currency)}</td></tr>`).join('')}</tbody></table>`; }
+function financeTable(items) { return `<table><thead><tr><th>Dokument</th><th>Kontrahent</th><th>Wystawiono</th><th>Termin</th><th>Status</th><th>Netto</th><th>Brutto</th><th></th></tr></thead><tbody>${items.map(x=>`<tr><td><span class="cell-title mono">${escapeHtml(x.number)}</span><span class="cell-subtitle">${escapeHtml(x.kind)} · ${escapeHtml(x.currency)}${x.order_number ? ` · ${escapeHtml(x.order_number)}` : ''}</span></td><td>${escapeHtml(x.client_name)}</td><td>${shortDate(x.issued_at)}</td><td>${shortDate(x.due_at)}</td><td>${statusBadge(x.status)}</td><td>${money(x.net,x.currency)}</td><td class="amount">${money(x.gross,x.currency)}</td><td><button class="small-button" data-print-invoice="${x.id}">Drukuj</button></td></tr>`).join('')}</tbody></table>`; }
 
 async function renderPurchases() {
-  const items = await api('/purchases');
-  app.innerHTML = `${pageHead('Zaopatrzenie', 'Rachunki zakupowe', 'Dokumenty od dostawców i przyjęcia magazynowe.', `<button class="secondary-button">Importuj XML</button><button class="primary-button">＋ Dodaj zakup</button>`)}<section class="panel"><div class="table-wrap"><table><thead><tr><th>Dokument</th><th>Dostawca</th><th>Data</th><th>Status</th><th>Wartość netto</th><th></th></tr></thead><tbody>${items.map(x=>`<tr><td class="cell-title mono">${escapeHtml(x.number)}</td><td>${escapeHtml(x.supplier)}</td><td>${shortDate(x.issued_at)}</td><td>${statusBadge(x.status)}</td><td class="amount">${money(x.net)}</td><td><button class="small-button">›</button></td></tr>`).join('')}</tbody></table></div></section>`;
+  const [items, inventory] = await Promise.all([api('/purchases'), api('/inventory')]);
+  state.purchaseInventory = inventory;
+  app.innerHTML = `${pageHead('Zaopatrzenie', 'Rachunki zakupowe', 'Każdy zapisany zakup tworzy przyjęcie magazynowe.', `<button class="primary-button" data-action="purchase">＋ Dodaj zakup</button>`)}<section class="panel"><div class="table-wrap"><table><thead><tr><th>Dokument</th><th>Dostawca</th><th>Data</th><th>Status</th><th>Pozycje</th><th>Netto</th><th>Brutto</th><th></th></tr></thead><tbody>${items.map(x=>`<tr><td class="cell-title mono">${escapeHtml(x.number)}</td><td>${escapeHtml(x.supplier)}</td><td>${shortDate(x.issued_at)}</td><td>${statusBadge(x.status)}</td><td>${Number(x.item_quantity).toLocaleString('pl-PL')}</td><td class="amount">${money(x.net,x.currency)}</td><td class="amount">${money(x.gross,x.currency)}</td><td><div class="row-actions"><button class="small-button" data-view-purchase="${x.id}">Otwórz</button><button class="small-button" data-export-purchase="${x.id}">XML</button></div></td></tr>`).join('')}</tbody></table></div></section>`;
+}
+
+function invoiceForm() {
+  const today = new Date().toISOString().slice(0,10);
+  const due = new Date(); due.setDate(due.getDate()+7);
+  return `<form id="invoice-form" class="stack-form">
+    <div class="form-grid"><label>Typ dokumentu<select name="kind"><option>FV</option><option>Paragon</option><option>Pro forma</option></select></label><label>Numer dokumentu<input name="number" placeholder="Zostaw puste, aby nadać automatycznie"></label></div>
+    <label>Zlecenie<select name="order_id" id="invoice-order"><option value="">Bez powiązania ze zleceniem</option>${state.salesOrders.map(order=>`<option value="${order.id}" data-client="${order.client_id}" data-net="${order.net_total}">${escapeHtml(order.number)} · ${escapeHtml(order.client_name)} · ${escapeHtml(order.registration)}</option>`).join('')}</select></label>
+    <label>Klient<select name="client_id" id="invoice-client" required>${clientOptions()}</select></label>
+    <div class="form-grid"><label>Data wystawienia<input name="issued_at" type="date" value="${today}" required></label><label>Termin płatności<input name="due_at" type="date" value="${due.toISOString().slice(0,10)}" required></label></div>
+    <div class="form-grid three"><label>Netto<input name="net" id="invoice-net" type="number" min="0" step="0.01" value="0" required></label><label>VAT %<input name="vat" type="number" min="0" max="100" step="0.01" value="23" required></label><label>Status<select name="status"><option>Do zapłaty</option><option>Opłacona</option><option>Po terminie</option></select></label></div>
+    <div class="form-footer"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Wystaw dokument</button></div>
+  </form>`;
+}
+
+function purchaseItemRow(item = {}) {
+  return `<div class="purchase-item-row" data-purchase-item>
+    <input class="purchase-sku" value="${escapeHtml(item.sku || '')}" placeholder="SKU" required>
+    <input class="purchase-name" value="${escapeHtml(item.name || '')}" placeholder="Nazwa części" required>
+    <input class="purchase-category" value="${escapeHtml(item.category || 'Inne')}" placeholder="Kategoria" required>
+    <input class="purchase-qty" type="number" min="0.01" step="0.01" value="${item.quantity || 1}" placeholder="Ilość" title="Ilość" required>
+    <input class="purchase-price" type="number" min="0" step="0.01" value="${item.unit_price || 0}" placeholder="Zakup netto" title="Cena zakupu netto" required>
+    <input class="purchase-sale" type="number" min="0" step="0.01" value="${item.sale_price || 0}" placeholder="Sprzedaż netto" title="Cena sprzedaży netto">
+    <strong class="purchase-total mono">${money((item.quantity || 1)*(item.unit_price || 0))}</strong>
+    <button type="button" class="small-button" data-remove-purchase-item>×</button>
+  </div>`;
+}
+
+function purchaseForm() {
+  const today = new Date().toISOString().slice(0,10);
+  return `<form id="purchase-form" class="stack-form">
+    <div class="form-grid"><label>Numer faktury / dokumentu<input name="number" required></label><label>Dostawca<input name="supplier" required></label></div>
+    <div class="form-grid"><label>NIP dostawcy<input name="supplier_nip"></label><label>Status<select name="status"><option>Zaksięgowana</option><option>Do zapłaty</option><option>Opłacona</option></select></label></div>
+    <div class="form-grid three"><label>Data dokumentu<input name="issued_at" type="date" value="${today}" required></label><label>Termin płatności<input name="due_at" type="date" value="${today}" required></label><label>VAT %<input name="vat" type="number" min="0" max="100" step="0.01" value="23" required></label></div>
+    <div class="purchase-items-head"><div><strong>Pozycje i przyjęcie magazynowe</strong><small>Zakup natychmiast zwiększy stan według SKU.</small></div><button type="button" class="secondary-button" data-add-purchase-item>＋ Pozycja</button></div>
+    <div class="purchase-item-labels"><span>SKU</span><span>Nazwa</span><span>Kategoria</span><span>Ilość</span><span>Zakup netto</span><span>Sprzedaż netto</span><span>Razem</span><span></span></div>
+    <div id="purchase-items">${purchaseItemRow()}</div>
+    <label>Uwagi<textarea name="notes"></textarea></label>
+    <div class="order-live-total" id="purchase-live-total"></div>
+    <div class="form-footer"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Zapisz zakup i przyjmij towar</button></div>
+  </form>`;
+}
+
+function recalculatePurchase() {
+  let net = 0;
+  modalLayer.querySelectorAll('[data-purchase-item]').forEach(row => {
+    const total = Number(row.querySelector('.purchase-qty').value || 0) * Number(row.querySelector('.purchase-price').value || 0);
+    row.querySelector('.purchase-total').textContent = money(total);
+    net += total;
+  });
+  const vat = Number(modalLayer.querySelector('#purchase-form [name="vat"]')?.value || 0);
+  const target = modalLayer.querySelector('#purchase-live-total');
+  if (target) target.innerHTML = `<span>Netto: <strong>${money(net)}</strong></span><span>Brutto: <strong>${money(net*(1+vat/100))}</strong></span>`;
+}
+
+const xmlEscape = value => String(value ?? '').replace(/[<>&'\"]/g, char => ({'<':'&lt;','>':'&gt;','&':'&amp;',"'":'&apos;','\"':'&quot;'}[char]));
+
+function openPrintDocument(title, body) {
+  const popup = window.open('', '_blank', 'width=920,height=1000');
+  if (!popup) return toast('Przeglądarka zablokowała okno wydruku');
+  popup.opener = null;
+  popup.document.write(`<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>body{font:14px Arial,sans-serif;color:#172033;margin:36px}h1{font-size:24px;margin:0 0 6px}.muted{color:#667085}.meta{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.box{border:1px solid #d8dee9;border-radius:8px;padding:14px}table{width:100%;border-collapse:collapse;margin-top:20px}th,td{padding:9px;border-bottom:1px solid #d8dee9;text-align:left}th{background:#f5f7fa}.right{text-align:right}.total{font-size:18px;font-weight:700;margin-top:20px;text-align:right}@media print{body{margin:15mm}}</style></head><body>${body}<script>window.onload=()=>window.print()<\/script></body></html>`);
+  popup.document.close();
+}
+
+async function printInvoice(id) {
+  const item = await api(`/invoices/${id}`);
+  openPrintDocument(item.number, `<p class="muted">Dokument sprzedaży · ${escapeHtml(item.kind)}</p><h1>${escapeHtml(item.number)}</h1>
+    <div class="meta"><div class="box"><strong>Sprzedawca</strong><p>Auto Centrum Nova</p></div><div class="box"><strong>Nabywca</strong><p>${escapeHtml(item.client_company || item.client_name)}<br>${item.client_nip ? `NIP ${escapeHtml(item.client_nip)}<br>` : ''}${escapeHtml(item.client_email || item.client_phone || '')}</p></div></div>
+    <table><tr><th>Data wystawienia</th><td>${escapeHtml(item.issued_at)}</td><th>Termin płatności</th><td>${escapeHtml(item.due_at)}</td></tr>${item.order_number ? `<tr><th>Zlecenie</th><td colspan="3">${escapeHtml(item.order_number)} · ${escapeHtml(item.order_title || '')}</td></tr>` : ''}</table>
+    <table><thead><tr><th>Opis</th><th class="right">Netto</th><th class="right">VAT</th><th class="right">Brutto</th></tr></thead><tbody><tr><td>${escapeHtml(item.order_title || 'Usługi i części warsztatowe')}</td><td class="right">${money(item.net,item.currency)}</td><td class="right">${item.vat}%</td><td class="right">${money(item.gross,item.currency)}</td></tr></tbody></table>
+    <div class="total">Do zapłaty: ${money(item.gross,item.currency)}</div>`);
+}
+
+async function showPurchase(id) {
+  const item = await api(`/purchases/${id}`);
+  openModal({title:item.number,eyebrow:'Dokument zakupu',content:`<div class="detail-hero"><div><h3>${escapeHtml(item.supplier)}</h3><p>${escapeHtml(item.issued_at)}${item.supplier_nip ? ` · NIP ${escapeHtml(item.supplier_nip)}` : ''} · ${escapeHtml(item.status)}</p></div></div>
+    <div class="table-wrap"><table><thead><tr><th>SKU</th><th>Nazwa</th><th>Ilość</th><th>Cena netto</th><th>Razem</th></tr></thead><tbody>${item.items.map(row=>`<tr><td class="mono">${escapeHtml(row.sku)}</td><td>${escapeHtml(row.name)}</td><td>${row.quantity}</td><td>${money(row.unit_price,item.currency)}</td><td class="amount">${money(row.quantity*row.unit_price,item.currency)}</td></tr>`).join('')}</tbody></table></div>
+    <div class="order-live-total"><span>Netto: <strong>${money(item.net,item.currency)}</strong></span><span>Brutto: <strong>${money(item.gross,item.currency)}</strong></span></div>
+    <div class="form-footer"><button class="secondary-button" data-export-purchase="${item.id}">Pobierz XML</button><button class="primary-button" data-print-purchase="${item.id}">Drukuj</button></div>`});
+}
+
+async function printPurchase(id) {
+  const item = await api(`/purchases/${id}`);
+  const rowsHtml = item.items.map(row=>`<tr><td>${escapeHtml(row.sku)}</td><td>${escapeHtml(row.name)}</td><td class="right">${row.quantity}</td><td class="right">${money(row.unit_price,item.currency)}</td><td class="right">${money(row.quantity*row.unit_price,item.currency)}</td></tr>`).join('');
+  openPrintDocument(item.number, `<p class="muted">Dokument zakupu i przyjęcia magazynowego</p><h1>${escapeHtml(item.number)}</h1><div class="meta"><div class="box"><strong>Dostawca</strong><p>${escapeHtml(item.supplier)}${item.supplier_nip ? `<br>NIP ${escapeHtml(item.supplier_nip)}` : ''}</p></div><div class="box"><strong>Daty</strong><p>Dokument: ${escapeHtml(item.issued_at)}<br>Termin: ${escapeHtml(item.due_at || '—')}</p></div></div><table><thead><tr><th>SKU</th><th>Nazwa</th><th class="right">Ilość</th><th class="right">Cena</th><th class="right">Razem</th></tr></thead><tbody>${rowsHtml}</tbody></table><div class="total">Brutto: ${money(item.gross,item.currency)}</div>`);
+}
+
+async function exportPurchaseXml(id) {
+  const item = await api(`/purchases/${id}`);
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<purchase><number>${xmlEscape(item.number)}</number><supplier nip="${xmlEscape(item.supplier_nip)}">${xmlEscape(item.supplier)}</supplier><issuedAt>${xmlEscape(item.issued_at)}</issuedAt><dueAt>${xmlEscape(item.due_at)}</dueAt><currency>${xmlEscape(item.currency)}</currency><vat>${item.vat}</vat><net>${item.net}</net><gross>${item.gross}</gross><items>${item.items.map(row=>`<item><sku>${xmlEscape(row.sku)}</sku><name>${xmlEscape(row.name)}</name><category>${xmlEscape(row.category)}</category><quantity>${row.quantity}</quantity><unitPrice>${row.unit_price}</unitPrice></item>`).join('')}</items></purchase>`;
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([xml], {type:'application/xml'}));
+  link.download = `${item.number.replace(/[^a-z0-9_-]+/gi,'_')}.xml`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  toast('Plik XML został przygotowany');
 }
 
 async function renderMessages() {
@@ -458,6 +557,131 @@ function exportReportCsv() {
   link.download = `raport-${state.reportTab}-${state.reportData.period.from}-${state.reportData.period.to}.csv`;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+const reportPrintFields = [
+  ['summary', 'Podsumowanie finansowe', 'Przychód, prace, części, koszty, wynagrodzenia i marża'],
+  ['orders', 'Zlecenia', 'Numery, klienci, pojazdy, statusy i wartości zleceń'],
+  ['employees', 'Pracownicy', 'Wypracowana wartość, jednostki pracy i wynagrodzenia'],
+  ['parts', 'Części', 'Ilości, zakup, sprzedaż i marża według SKU'],
+  ['services', 'Prace', 'Jednostki, średnia stawka i przychód z prac'],
+];
+
+function reportPrintForm() {
+  return `<form id="report-print-form" class="stack-form report-print-form">
+    <p class="form-note">Wydruk zachowa wybrany okres i filtr pracownika. Zaznacz informacje, które mają znaleźć się w dokumencie.</p>
+    <div class="report-print-options">
+      ${reportPrintFields.map(([key,label,note]) => `<label class="report-print-option"><input type="checkbox" name="section" value="${key}" checked><span><strong>${label}</strong><small>${note}</small></span></label>`).join('')}
+    </div>
+    <div class="report-print-details">
+      <strong>Kolumny finansowe</strong>
+      <label class="check-row"><input type="checkbox" name="show_costs" checked> Koszt zakupu części</label>
+      <label class="check-row"><input type="checkbox" name="show_revenue" checked> Sprzedaż i przychód</label>
+      <label class="check-row"><input type="checkbox" name="show_margin" checked> Marża</label>
+      <label class="check-row"><input type="checkbox" name="show_earnings" checked> Wynagrodzenia pracowników</label>
+    </div>
+    <div class="form-footer"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Otwórz formę drukowania</button></div>
+  </form>`;
+}
+
+const printCell = value => `<td>${value}</td>`;
+const printTable = (headers, rows, emptyText) => rows.length ? `<table><thead><tr>${headers.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(printCell).join('')}</tr>`).join('')}</tbody></table>` : `<p class="empty">${emptyText}</p>`;
+
+function buildReportPrintHtml(options) {
+  const data = state.reportData;
+  const selected = new Set(options.sections);
+  const employee = data.period.employee_id ? state.bootstrap.employees.find(item => String(item.id) === String(data.period.employee_id)) : null;
+  const showCosts = options.show_costs;
+  const showRevenue = options.show_revenue;
+  const showMargin = options.show_margin;
+  const showEarnings = options.show_earnings;
+  const sections = [];
+
+  if (selected.has('summary')) {
+    const metrics = [
+      ['Liczba zleceń', data.summary.order_count],
+      ['Jednostki / r-g', data.summary.labor_units],
+      ...(showRevenue ? [['Przychód razem', money(data.summary.total_revenue)], ['Wartość prac', money(data.summary.labor_revenue)], ['Sprzedaż części', money(data.summary.parts_revenue)]] : []),
+      ...(showCosts ? [['Zakup części', money(data.summary.parts_cost)]] : []),
+      ...(showEarnings ? [['Wynagrodzenia', money(data.summary.employee_earnings)]] : []),
+      ...(showMargin ? [['Marża części', money(data.summary.parts_margin)], ['Marża po kosztach', money(data.summary.gross_margin)]] : []),
+    ];
+    sections.push(`<section><h2>Podsumowanie</h2><div class="metrics">${metrics.map(([label,value])=>`<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div></section>`);
+  }
+
+  if (selected.has('orders')) {
+    const headers = ['Data / zlecenie','Klient i pojazd','Pracownik','Status','Jednostki'];
+    if (showRevenue) headers.push('Prace','Sprzedaż części','Razem');
+    if (showCosts) headers.push('Zakup części');
+    const rows = data.orders.map(item => {
+      const row = [`${escapeHtml(item.created_date)}<br><strong>${escapeHtml(item.number)}</strong>`, `${escapeHtml(item.client_name)}<br>${escapeHtml(item.registration)} · ${escapeHtml(item.title)}`, escapeHtml(item.employee_name), escapeHtml(item.status), item.labor_units];
+      if (showRevenue) row.push(money(item.labor_revenue),money(item.parts_revenue),`<strong>${money(item.total_revenue)}</strong>`);
+      if (showCosts) row.push(money(item.parts_cost));
+      return row;
+    });
+    sections.push(`<section><h2>Zlecenia</h2>${printTable(headers,rows,'Brak zleceń w wybranym okresie.')}</section>`);
+  }
+
+  if (selected.has('employees')) {
+    const headers = ['Pracownik','Stanowisko','Zlecenia','Jednostki / r-g'];
+    if (showRevenue) headers.push('Prace','Części','Razem');
+    if (showEarnings) headers.push('Wynagrodzenie');
+    const rows = data.employees.map(item => {
+      const row = [`<strong>${escapeHtml(item.employee_name)}</strong>`,escapeHtml(item.employee_role),item.order_count,item.labor_units];
+      if (showRevenue) row.push(money(item.labor_revenue),money(item.parts_revenue),money(item.total_revenue));
+      if (showEarnings) row.push(`<strong>${money(item.estimated_earnings)}</strong>`);
+      return row;
+    });
+    sections.push(`<section><h2>Pracownicy</h2>${printTable(headers,rows,'Brak danych pracowników.')}</section>`);
+  }
+
+  if (selected.has('parts')) {
+    const headers = ['Część / SKU','Ilość','Zlecenia'];
+    if (showCosts) headers.push('Zakup');
+    if (showRevenue) headers.push('Sprzedaż');
+    if (showMargin) headers.push('Marża');
+    const rows = data.parts.map(item => {
+      const row = [`<strong>${escapeHtml(item.name)}</strong><br>${escapeHtml(item.sku)}`,item.quantity,item.order_count];
+      if (showCosts) row.push(money(item.purchase_total));
+      if (showRevenue) row.push(money(item.sales_total));
+      if (showMargin) row.push(`<strong>${money(item.margin)}</strong>`);
+      return row;
+    });
+    sections.push(`<section><h2>Części</h2>${printTable(headers,rows,'Brak części w wybranym okresie.')}</section>`);
+  }
+
+  if (selected.has('services')) {
+    const headers = ['Praca','Zlecenia','Jednostki / r-g'];
+    if (showRevenue) headers.push('Średnia stawka','Przychód');
+    const rows = data.services.map(item => {
+      const row = [`<strong>${escapeHtml(item.name)}</strong>`,item.order_count,item.labor_units];
+      if (showRevenue) row.push(money(item.average_rate),money(item.revenue));
+      return row;
+    });
+    sections.push(`<section><h2>Prace</h2>${printTable(headers,rows,'Brak prac w wybranym okresie.')}</section>`);
+  }
+
+  return `<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>Raport warsztatu ${escapeHtml(data.period.from)} - ${escapeHtml(data.period.to)}</title><style>
+    @page{size:A4 landscape;margin:10mm}*{box-sizing:border-box}body{font:9px Arial;color:#171d28;margin:0}.head{display:flex;justify-content:space-between;gap:24px;border-bottom:3px solid #ed6b3f;padding-bottom:10px;margin-bottom:14px}.brand{font-size:18px;font-weight:900;color:#ed6b3f}.head h1{font-size:20px;margin:4px 0}.meta{text-align:right;line-height:1.55}.meta strong{display:block;font-size:11px}section{margin:0 0 18px;break-inside:auto}h2{font-size:13px;margin:0 0 7px;padding-bottom:4px;border-bottom:1px solid #ed6b3f}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}.metrics div{border:1px solid #d9dde4;padding:7px}.metrics span{display:block;color:#697181;font-size:8px;text-transform:uppercase}.metrics strong{display:block;font-size:13px;margin-top:3px}table{width:100%;border-collapse:collapse;page-break-inside:auto}thead{display:table-header-group}tr{page-break-inside:avoid}th,td{border:1px solid #d9dde4;padding:5px 6px;text-align:left;vertical-align:top}th{background:#f3f5f7;font-size:8px;text-transform:uppercase}.empty{border:1px solid #d9dde4;padding:10px;color:#697181}.footer{margin-top:12px;padding-top:6px;border-top:1px solid #d9dde4;color:#697181;text-align:right}@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+  </style></head><body><header class="head"><div><div class="brand">NOVA workshop OS</div><h1>Raport warsztatu</h1><div>Analityka administratora</div></div><div class="meta"><strong>${escapeHtml(data.period.from)} – ${escapeHtml(data.period.to)}</strong><span>Pracownik: ${escapeHtml(employee ? `${employee.name} · ${employee.role}` : 'Wszyscy pracownicy')}</span><br><span>Wygenerowano: ${new Date().toLocaleString('pl-PL')}</span></div></header>${sections.join('')}<div class="footer">Nova Workshop CRM · raport administracyjny</div><script>window.addEventListener('load',()=>setTimeout(()=>window.print(),150));<\/script></body></html>`;
+}
+
+function printSelectedReport(form) {
+  const sections = [...form.querySelectorAll('input[name="section"]:checked')].map(input => input.value);
+  if (!sections.length) return toast('Wybierz co najmniej jedną sekcję raportu');
+  const options = {
+    sections,
+    show_costs: form.elements.show_costs.checked,
+    show_revenue: form.elements.show_revenue.checked,
+    show_margin: form.elements.show_margin.checked,
+    show_earnings: form.elements.show_earnings.checked,
+  };
+  const printWindow = window.open('', '_blank');
+  if (!printWindow) return toast('Przeglądarka zablokowała okno wydruku');
+  printWindow.opener = null;
+  printWindow.document.write(buildReportPrintHtml(options));
+  printWindow.document.close();
+  closeModal();
 }
 
 const renderers = { dashboard: renderDashboard, orders: renderOrders, calendar: renderCalendar, clients: renderClients, inventory: renderInventory, tires: renderTires, sales: renderSales, purchases: renderPurchases, messages: renderMessages, reports: renderReports, admin: renderAdmin };
@@ -898,6 +1122,8 @@ document.addEventListener('click', async event => {
   if (action === 'message') openModal({title:'Nowa wiadomość SMS',content:messageForm()});
   if (action === 'scan') openDocumentScanner();
   if (action === 'stock') openModal({title:'Nowa pozycja magazynowa',eyebrow:'Przyjęcie towaru',content:inventoryForm()});
+  if (action === 'invoice') openModal({title:'Wystaw dokument sprzedaży',eyebrow:'Sprzedaż',content:invoiceForm()});
+  if (action === 'purchase') { openModal({title:'Dodaj dokument zakupu',eyebrow:'Zakup i przyjęcie magazynowe',className:'purchase-modal',content:purchaseForm()}); recalculatePurchase(); }
   if (action === 'user') openModal({title:'Nowe konto użytkownika',eyebrow:'Bezpieczeństwo',content:userForm()});
   if (action === 'employee') openModal({title:'Nowy pracownik',eyebrow:'Zespół',content:employeeForm()});
   if (action === 'logout') {
@@ -913,7 +1139,13 @@ document.addEventListener('click', async event => {
     return;
   }
   if (event.target.closest('[data-report-export]')) { exportReportCsv(); return; }
-  if (event.target.closest('[data-report-print]')) { window.print(); return; }
+  if (event.target.closest('[data-report-print]')) { openModal({title:'Forma wydruku raportu',eyebrow:'Raport warsztatu',className:'report-print-modal',content:reportPrintForm()}); return; }
+  const printInvoiceButton = event.target.closest('[data-print-invoice]'); if (printInvoiceButton) return printInvoice(printInvoiceButton.dataset.printInvoice);
+  const viewPurchaseButton = event.target.closest('[data-view-purchase]'); if (viewPurchaseButton) return showPurchase(viewPurchaseButton.dataset.viewPurchase);
+  const exportPurchaseButton = event.target.closest('[data-export-purchase]'); if (exportPurchaseButton) return exportPurchaseXml(exportPurchaseButton.dataset.exportPurchase);
+  const printPurchaseButton = event.target.closest('[data-print-purchase]'); if (printPurchaseButton) return printPurchase(printPurchaseButton.dataset.printPurchase);
+  if (event.target.closest('[data-add-purchase-item]')) { document.querySelector('#purchase-items').insertAdjacentHTML('beforeend',purchaseItemRow()); return recalculatePurchase(); }
+  const removePurchaseItem = event.target.closest('[data-remove-purchase-item]'); if (removePurchaseItem) { removePurchaseItem.closest('[data-purchase-item]').remove(); return recalculatePurchase(); }
   const editUser = event.target.closest('[data-edit-user]');
   if (editUser) {
     const user = state.adminData.users.find(item => String(item.id) === editUser.dataset.editUser);
@@ -995,8 +1227,25 @@ document.addEventListener('change', async event => {
   if (event.target.id === 'appointment-client') document.querySelector('#appointment-vehicle').innerHTML = vehicleOptions(event.target.value);
   if (event.target.id === 'message-client') { const c=state.bootstrap.clients.find(x=>String(x.id)===event.target.value); document.querySelector('#message-phone').value=c?.phone||''; }
   if (event.target.id === 'message-template') { document.querySelector('#message-body').value=event.target.value; document.querySelector('#sms-count').textContent=event.target.value.length; }
+  if (event.target.id === 'invoice-order') {
+    const option = event.target.selectedOptions[0];
+    if (option?.dataset.client) document.querySelector('#invoice-client').value = option.dataset.client;
+    if (option?.dataset.net) document.querySelector('#invoice-net').value = Number(option.dataset.net).toFixed(2);
+  }
+  if (event.target.matches('.purchase-sku')) {
+    const stock = state.purchaseInventory.find(item => item.sku.toUpperCase() === event.target.value.trim().toUpperCase());
+    if (stock) {
+      const row = event.target.closest('[data-purchase-item]');
+      row.querySelector('.purchase-name').value = stock.name;
+      row.querySelector('.purchase-category').value = stock.category;
+      row.querySelector('.purchase-price').value = stock.purchase_price;
+      row.querySelector('.purchase-sale').value = stock.sale_price;
+    }
+    recalculatePurchase();
+  }
   if (event.target.id === 'document-file' && event.target.files[0]) processDocumentImage(event.target.files[0]);
   if (event.target.closest('[data-order-item]')) recalculateOrderItems();
+  if (event.target.closest('[data-purchase-item]') || event.target.closest('#purchase-form [name="vat"]')) recalculatePurchase();
 });
 
 document.addEventListener('input', async event => {
@@ -1033,6 +1282,10 @@ document.addEventListener('submit', async event => {
       await renderReports();
       return;
     }
+    if (event.target.id === 'report-print-form') {
+      printSelectedReport(event.target);
+      return;
+    }
     if (event.target.id === 'worker-order-form') {
       const result = await api(`/orders/${event.target.dataset.id}`, {method:'PATCH',body:{status:event.target.elements.status.value}});
       closeModal(); toast(result.message); await navigate('orders');
@@ -1045,6 +1298,17 @@ document.addEventListener('submit', async event => {
     if (event.target.id === 'inventory-form') await submitForm(event.target, '/inventory');
     if (event.target.id === 'user-form') await submitForm(event.target, '/admin/users');
     if (event.target.id === 'employee-form') await submitForm(event.target, '/admin/employees');
+    if (event.target.id === 'invoice-form') await submitForm(event.target, '/invoices');
+    if (event.target.id === 'purchase-form') {
+      const data = Object.fromEntries(new FormData(event.target));
+      data.items = [...event.target.querySelectorAll('[data-purchase-item]')].map(row => ({
+        sku:row.querySelector('.purchase-sku').value,name:row.querySelector('.purchase-name').value,
+        category:row.querySelector('.purchase-category').value,quantity:row.querySelector('.purchase-qty').value,
+        unit_price:row.querySelector('.purchase-price').value,sale_price:row.querySelector('.purchase-sale').value,
+      }));
+      const result = await api('/purchases',{method:'POST',body:data});
+      closeModal(); toast(result.message); await renderPurchases();
+    }
     if (event.target.id === 'user-edit-form') {
       const data = Object.fromEntries(new FormData(event.target));
       data.active = event.target.elements.active.checked;

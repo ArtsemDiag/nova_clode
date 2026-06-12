@@ -77,10 +77,16 @@ def cleanup(marker):
         client_ids = [row[0] for row in db.execute("SELECT id FROM clients WHERE name=?", (marker,))]
         if client_ids:
             placeholders = ",".join("?" for _ in client_ids)
+            db.execute(f"DELETE FROM invoices WHERE client_id IN ({placeholders})", client_ids)
             db.execute(f"DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE client_id IN ({placeholders}))", client_ids)
             db.execute(f"DELETE FROM orders WHERE client_id IN ({placeholders})", client_ids)
             db.execute(f"DELETE FROM vehicles WHERE client_id IN ({placeholders})", client_ids)
             db.execute(f"DELETE FROM clients WHERE id IN ({placeholders})", client_ids)
+        purchase_ids = [row[0] for row in db.execute("SELECT id FROM purchases WHERE supplier=?", (marker,))]
+        if purchase_ids:
+            placeholders = ",".join("?" for _ in purchase_ids)
+            db.execute(f"DELETE FROM purchase_items WHERE purchase_id IN ({placeholders})", purchase_ids)
+            db.execute(f"DELETE FROM purchases WHERE id IN ({placeholders})", purchase_ids)
         db.execute("DELETE FROM inventory WHERE sku=? OR sku LIKE 'TEST-%'", (marker,))
         db.execute("DELETE FROM app_users WHERE username LIKE ?", (marker.lower() + "%",))
         db.execute("DELETE FROM employees WHERE name=?", (marker,))
@@ -148,15 +154,34 @@ def main():
             "vin": "TESTVIN00000000001",
         })
         check(status == 201 and client.get("vehicle_id"), "doradca może dodać klienta z pojazdem")
+        today = date.today().isoformat()
         status, order = advisor.request("/orders", "POST", {
             "client_id": client["id"], "vehicle_id": client["vehicle_id"], "employee_id": employee["id"], "title": "Test uprawnień",
+            "due_at": f"{today}T15:30",
         })
         check(status == 201 and order.get("id"), "doradca może utworzyć zlecenie")
-        status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"items": [
+        status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"released_at": f"{today}T17:00", "items": [
             {"kind": "service", "name": "Diagnostyka", "quantity": 1, "unit_price": 100},
             {"kind": "part", "name": "Część testowa", "sku": marker, "quantity": 1, "unit_price": 25},
         ]})
         check(status == 200, "doradca może dodawać prace i części do zlecenia")
+        status, stock_items = advisor.request("/inventory")
+        test_stock = next(item for item in stock_items if item["sku"] == marker.upper())
+        check(test_stock["quantity"] == 2, "część dodana do zlecenia pomniejsza stan magazynu")
+        status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"items": [
+            {"kind": "service", "name": "Diagnostyka", "quantity": 1, "unit_price": 100},
+            {"kind": "part", "name": "Część testowa", "sku": marker, "quantity": 2, "unit_price": 25},
+        ]})
+        status, stock_items = advisor.request("/inventory")
+        test_stock = next(item for item in stock_items if item["sku"] == marker.upper())
+        check(test_stock["quantity"] == 1, "zmiana ilości części rozlicza tylko różnicę magazynową")
+        status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"items": [
+            {"kind": "service", "name": "Diagnostyka", "quantity": 1, "unit_price": 100},
+            {"kind": "part", "name": "Część testowa", "sku": marker, "quantity": 1, "unit_price": 25},
+        ]})
+        status, calendar = advisor.request(f"/appointments?date={today}")
+        check(status == 200 and any(item.get("order_id") == order["id"] and item.get("event_kind") == "Planowane zakończenie" for item in calendar), "termin zlecenia pojawia się w kalendarzu")
+        check(any(item.get("order_id") == order["id"] and item.get("event_kind") == "Wydanie pojazdu" for item in calendar), "data wydania pojazdu pojawia się w kalendarzu")
         status, detail = advisor.request(f"/orders/{order['id']}")
         check(status == 200 and len(detail["items"]) == 2 and detail["photo_limit"] == 10, "karta zlecenia zapisuje pozycje i galerię")
 
@@ -189,7 +214,21 @@ def main():
 
         status, users = admin.request("/admin/users")
         check(status == 200 and any(user["username"] == marker.lower() for user in users), "administrator widzi konta użytkowników")
-        today = date.today().isoformat()
+        status, invoice = admin.request("/invoices", "POST", {
+            "client_id": client["id"], "order_id": order["id"], "kind": "FV", "issued_at": today,
+            "due_at": today, "vat": 23, "status": "Do zapłaty",
+        })
+        check(status == 201 and invoice.get("number"), "administrator wystawia dokument sprzedaży ze zlecenia")
+        status, purchase = admin.request("/purchases", "POST", {
+            "number": marker, "supplier": marker, "supplier_nip": "1234567890", "issued_at": today, "due_at": today, "vat": 23,
+            "items": [{"sku": marker, "name": "Część testowa", "category": "Test", "quantity": 2, "unit_price": 9, "sale_price": 25}],
+        })
+        check(status == 201 and purchase.get("id"), "zakup przyjmuje pozycje magazynowe")
+        status, purchase_detail = admin.request(f"/purchases/{purchase['id']}")
+        check(status == 200 and len(purchase_detail["items"]) == 1 and purchase_detail["net"] == 18, "dokument zakupu jest gotowy do podglądu i eksportu XML")
+        status, stock_items = admin.request("/inventory")
+        test_stock = next(item for item in stock_items if item["sku"] == marker.upper())
+        check(test_stock["quantity"] == 4, "zakup automatycznie zwiększa stan magazynowy")
         status, report = admin.request(f"/admin/reports?from={today}&to={today}")
         check(status == 200 and report["summary"]["parts_cost"] >= 10 and report["summary"]["parts_revenue"] >= 25, f"raport utrwala zakup i sprzedaż części: {report.get('summary')}")
         employee_report = next(item for item in report["employees"] if item["employee_id"] == employee["id"])
