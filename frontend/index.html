@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>Nova Workshop CRM</title>
+  <link rel="stylesheet" href="/styles.css?v=security-2">
+</head>
+<body>
+  <section class="login-screen" id="login-screen" hidden>
+    <div class="login-card">
+      <div class="login-brand"><span class="brand-mark">N</span><span><strong>NOVA</strong><small>workshop OS</small></span></div>
+      <p class="eyebrow">Bezpieczny dostęp</p>
+      <h1>Zaloguj się do warsztatu</h1>
+      <p class="login-copy">Użyj konta nadanego przez administratora.</p>
+      <form id="login-form" class="stack-form">
+        <label>Login<input name="username" autocomplete="username" required autofocus></label>
+        <label>Hasło lub PIN<input name="password" type="password" autocomplete="current-password" required></label>
+        <p class="login-error" id="login-error" hidden></p>
+        <button class="primary-button login-button" type="submit">Zaloguj się</button>
+      </form>
+    </div>
+  </section>
+
+  <div class="app-shell" hidden>
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" id="brand-link" href="#dashboard" aria-label="Nova Workshop">
+        <span class="brand-mark">N</span>
+        <span><strong>NOVA</strong><small>workshop OS</small></span>
+      </a>
+      <nav class="nav" aria-label="Główna nawigacja">
+        <a href="#dashboard" data-route="dashboard" data-admin-only><span class="nav-icon">⌂</span><span>Pulpit</span></a>
+        <a href="#orders" data-route="orders"><span class="nav-icon">▤</span><span>Zlecenia</span><b id="nav-orders">0</b></a>
+        <a href="#calendar" data-route="calendar"><span class="nav-icon">□</span><span>Terminarz</span></a>
+        <a href="#clients" data-route="clients"><span class="nav-icon">◎</span><span>Klienci i pojazdy</span></a>
+        <a href="#inventory" data-route="inventory"><span class="nav-icon">◇</span><span>Magazyn</span><i id="nav-stock"></i></a>
+        <a href="#tires" data-route="tires" data-admin-only><span class="nav-icon">◉</span><span>Przechowalnia opon</span></a>
+        <a href="#sales" data-route="sales" data-admin-only><span class="nav-icon">▧</span><span>Sprzedaż</span></a>
+        <a href="#purchases" data-route="purchases" data-admin-only><span class="nav-icon">⇩</span><span>Zakupy</span></a>
+        <a href="#messages" data-route="messages" data-admin-only><span class="nav-icon">✉</span><span>Wiadomości</span></a>
+        <a href="#reports" data-route="reports" data-admin-only hidden><span class="nav-icon">↗</span><span>Raporty</span></a>
+        <a href="#admin" data-route="admin" data-admin-only hidden><span class="nav-icon">⚙</span><span>Administracja</span></a>
+      </nav>
+      <div class="sidebar-footer">
+        <button class="workspace-switcher" id="logout-button" data-action="logout" type="button" title="Wyloguj się">
+          <span class="avatar" id="profile-initials">AK</span>
+          <span><strong id="profile-name">Użytkownik</strong><small id="profile-role">Auto Centrum Nova</small></span>
+          <span>↪</span>
+        </button>
+        <div class="sync-state"><span></span> Połączenie chronione</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-button mobile-menu" id="mobile-menu" aria-label="Otwórz menu">☰</button>
+        <button class="global-search" id="open-search" type="button">
+          <span>⌕</span><span>Szukaj klienta, VIN, rejestracji lub zlecenia…</span><kbd>⌘ K</kbd>
+        </button>
+        <div class="topbar-actions">
+          <button class="icon-button" id="quick-scan" title="Skanuj dowód rejestracyjny">⌗</button>
+          <button class="icon-button notification-button" id="notifications" title="Powiadomienia">♢<span></span></button>
+          <button class="primary-button" id="global-add"><span>＋</span> Nowe zlecenie</button>
+        </div>
+      </header>
+      <section class="content" id="app" aria-live="polite">
+        <div class="page-loader"><span></span><p>Przygotowujemy warsztat…</p></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-layer" id="modal-layer" hidden></div>
+  <div class="toast-stack" id="toasts" aria-live="assertive"></div>
+
+  <template id="modal-template">
+    <div class="modal-backdrop" data-close-modal></div>
+    <section class="modal" role="dialog" aria-modal="true">
+      <header><div><p class="eyebrow modal-eyebrow"></p><h2 class="modal-title"></h2></div><button class="icon-button" data-close-modal aria-label="Zamknij">×</button></header>
+      <div class="modal-body"></div>
+    </section>
+  </template>
+
+  <script src="/app.js?v=security-2" defer></script>
+</body>
+</html>

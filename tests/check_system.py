@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+import json
+import os
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from datetime import date
+from http.cookiejar import CookieJar
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from backend.server import DB_PATH, parse_registration_document
+
+
+BASE = os.environ.get("API_BASE", "http://127.0.0.1:8080/api")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+    print(f"OK  {message}")
+
+
+class ApiClient:
+    def __init__(self):
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        self.csrf = ""
+
+    def request(self, path, method="GET", body=None, csrf=True):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"}
+        if csrf and method != "GET" and self.csrf:
+            headers["X-CSRF-Token"] = self.csrf
+        request = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
+        try:
+            with self.opener.open(request, timeout=8) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.load(exc)
+
+    def login(self, username, password):
+        status, payload = self.request("/auth/login", "POST", {"username": username, "password": password}, csrf=False)
+        if status == 200:
+            self.csrf = payload["csrf_token"]
+        return status, payload
+
+
+def initial_admin_credentials():
+    path = ROOT / "data" / "initial-admin.txt"
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, value = line.split(":", 1)
+        values[key.strip()] = value.strip()
+    return values["login"], values["password"]
+
+
+def parser_checks():
+    parsed = parse_registration_document([
+        {"text": "PCH PM85", "y": 0.50, "confidence": 1},
+        {"text": "D.1 VOLKSWAGEN", "y": 0.46, "confidence": 1},
+        {"text": "D.3 TOURAN", "y": 0.37, "confidence": 1},
+        {"text": "E WVGZZZ1TZEW010883", "y": 0.33, "confidence": 1},
+        {"text": "P.1 1968", "y": 0.25, "confidence": 1},
+        {"text": "B 27.08.2013", "y": 0.60, "confidence": 1},
+        {"text": "25.04.2024", "y": 0.20, "confidence": 1},
+    ])
+    check(parsed["registration"] == "PCH PM85" and parsed["vin"] == "WVGZZZ1TZEW010883", "parser odczytuje rejestrację i VIN")
+    check(parsed["make"] == "VOLKSWAGEN" and parsed["model"] == "TOURAN" and parsed["engine_capacity"] == "1968", "parser odczytuje dane pojazdu")
+    check(parsed["year"] == "2013", "parser wybiera najwcześniejszy rok z pola B")
+
+
+def cleanup(marker):
+    with sqlite3.connect(DB_PATH) as db:
+        client_ids = [row[0] for row in db.execute("SELECT id FROM clients WHERE name=?", (marker,))]
+        if client_ids:
+            placeholders = ",".join("?" for _ in client_ids)
+            db.execute(f"DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE client_id IN ({placeholders}))", client_ids)
+            db.execute(f"DELETE FROM orders WHERE client_id IN ({placeholders})", client_ids)
+            db.execute(f"DELETE FROM vehicles WHERE client_id IN ({placeholders})", client_ids)
+            db.execute(f"DELETE FROM clients WHERE id IN ({placeholders})", client_ids)
+        db.execute("DELETE FROM inventory WHERE sku=? OR sku LIKE 'TEST-%'", (marker,))
+        db.execute("DELETE FROM app_users WHERE username LIKE ?", (marker.lower() + "%",))
+        db.execute("DELETE FROM employees WHERE name=?", (marker,))
+        db.commit()
+
+
+def main():
+    parser_checks()
+    marker = f"TEST-{uuid.uuid4().hex[:8]}"
+    admin = ApiClient()
+    advisor = ApiClient()
+    worker = ApiClient()
+    anonymous = ApiClient()
+    try:
+        status, _ = anonymous.request("/bootstrap")
+        check(status == 401, "niezalogowane API jest zablokowane")
+
+        admin_login, admin_password = initial_admin_credentials()
+        status, session = admin.login(admin_login, admin_password)
+        check(status == 200 and session["user"]["role"] == "admin", "administrator może się zalogować")
+
+        status, bootstrap = admin.request("/bootstrap")
+        check(status == 200 and all(key in bootstrap for key in ("clients", "vehicles", "employees")), "chronione API odpowiada administratorowi")
+        status, employee = admin.request("/admin/employees", "POST", {
+            "name": marker, "role": "Mechanik testowy", "color": "#2563eb", "hourly_rate": 50, "labor_commission": 10,
+        })
+        check(status == 201 and employee.get("id"), "administrator ustawia pracownika i zasady wynagrodzenia")
+
+        advisor_password = "2468"
+        status, created_user = admin.request("/admin/users", "POST", {
+            "username": marker.lower(), "display_name": "Doradca testowy", "role": "advisor", "password": advisor_password,
+        })
+        check(status == 201 and created_user.get("id"), "administrator tworzy konto doradcy")
+
+        worker_username = marker.lower() + ".w"
+        status, _ = admin.request("/admin/users", "POST", {
+            "username": worker_username, "display_name": "Mechanik testowy", "role": "worker", "password": "Mechanik2026!",
+            "employee_id": employee["id"],
+        })
+        check(status == 400, "konto pracownika wymaga czterocyfrowego PIN-u")
+        status, created_worker = admin.request("/admin/users", "POST", {
+            "username": worker_username, "display_name": "Mechanik testowy", "role": "worker", "password": "1357",
+            "employee_id": employee["id"],
+        })
+        check(status == 201 and created_worker.get("id"), "administrator tworzy konto pracownika z PIN-em")
+
+        status, session = advisor.login(marker.lower(), advisor_password)
+        check(status == 200 and session["user"]["role"] == "advisor", "doradca może się zalogować")
+        status, _ = advisor.request("/admin/users")
+        check(status == 403, "doradca nie ma dostępu do administracji")
+        status, _ = advisor.request("/admin/reports")
+        check(status == 403, "doradca nie ma dostępu do raportów finansowych")
+
+        status, _ = advisor.request("/inventory", "POST", {"sku": marker, "name": "Test CSRF", "category": "Test"}, csrf=False)
+        check(status == 403, "modyfikacja bez tokenu CSRF jest blokowana")
+        status, stock = advisor.request("/inventory", "POST", {
+            "sku": marker, "name": "Część testowa", "category": "Test", "quantity": 2, "purchase_price": 10, "sale_price": 25,
+        })
+        check(status == 201 and stock.get("id"), "doradca może dodać część do magazynu")
+        status, _ = advisor.request(f"/inventory/{stock['id']}", "PATCH", {"delta": 1})
+        check(status == 200, "doradca może zmienić stan magazynowy")
+
+        status, client = advisor.request("/clients", "POST", {
+            "name": marker, "phone": "+48 500 000 000", "registration": marker[-8:], "make": "Test", "model": "Auto",
+            "vin": "TESTVIN00000000001",
+        })
+        check(status == 201 and client.get("vehicle_id"), "doradca może dodać klienta z pojazdem")
+        status, order = advisor.request("/orders", "POST", {
+            "client_id": client["id"], "vehicle_id": client["vehicle_id"], "employee_id": employee["id"], "title": "Test uprawnień",
+        })
+        check(status == 201 and order.get("id"), "doradca może utworzyć zlecenie")
+        status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"items": [
+            {"kind": "service", "name": "Diagnostyka", "quantity": 1, "unit_price": 100},
+            {"kind": "part", "name": "Część testowa", "sku": marker, "quantity": 1, "unit_price": 25},
+        ]})
+        check(status == 200, "doradca może dodawać prace i części do zlecenia")
+        status, detail = advisor.request(f"/orders/{order['id']}")
+        check(status == 200 and len(detail["items"]) == 2 and detail["photo_limit"] == 10, "karta zlecenia zapisuje pozycje i galerię")
+
+        status, hidden_order = advisor.request("/orders", "POST", {
+            "client_id": client["id"], "vehicle_id": client["vehicle_id"], "title": "Zlecenie bez przypisania",
+        })
+        check(status == 201 and hidden_order.get("id"), "doradca może utworzyć nieprzypisane zlecenie")
+
+        status, session = worker.login(worker_username, "1357")
+        check(status == 200 and session["user"]["role"] == "worker", "pracownik może zalogować się czterocyfrowym PIN-em")
+        status, worker_orders = worker.request("/orders")
+        check(status == 200 and [item["id"] for item in worker_orders] == [order["id"]], "pracownik widzi tylko własne aktywne zlecenia")
+        check("net_total" not in worker_orders[0], "lista pracownika nie ujawnia wartości finansowych")
+        status, worker_detail = worker.request(f"/orders/{order['id']}")
+        check(status == 200 and "net_total" not in worker_detail and "unit_price" not in worker_detail["items"][0], "karta pracownika nie ujawnia cen")
+        status, _ = worker.request(f"/orders/{hidden_order['id']}")
+        check(status == 404, "pracownik nie może otworzyć cudzego lub nieprzypisanego zlecenia")
+        status, worker_stock = worker.request("/inventory")
+        check(status == 200 and "purchase_price" not in worker_stock[0] and "sale_price" not in worker_stock[0], "magazyn pracownika nie ujawnia cen")
+        status, _ = worker.request("/admin/reports")
+        check(status == 403, "pracownik nie ma dostępu do raportów")
+        status, _ = worker.request("/orders", "POST", {
+            "client_id": client["id"], "vehicle_id": client["vehicle_id"], "title": "Niedozwolone zlecenie",
+        })
+        check(status == 403, "pracownik nie może tworzyć zleceń")
+        status, _ = worker.request(f"/inventory/{stock['id']}", "PATCH", {"delta": 1})
+        check(status == 403, "pracownik nie może zmieniać magazynu")
+        status, _ = worker.request(f"/orders/{order['id']}", "PATCH", {"status": "W realizacji"})
+        check(status == 200, "pracownik może aktualizować status własnego zlecenia")
+
+        status, users = admin.request("/admin/users")
+        check(status == 200 and any(user["username"] == marker.lower() for user in users), "administrator widzi konta użytkowników")
+        today = date.today().isoformat()
+        status, report = admin.request(f"/admin/reports?from={today}&to={today}")
+        check(status == 200 and report["summary"]["parts_cost"] >= 10 and report["summary"]["parts_revenue"] >= 25, f"raport utrwala zakup i sprzedaż części: {report.get('summary')}")
+        employee_report = next(item for item in report["employees"] if item["employee_id"] == employee["id"])
+        check(employee_report["labor_revenue"] >= 100 and employee_report["labor_units"] >= 1, "raport liczy wypracowaną wartość pracownika")
+        check(employee_report["estimated_earnings"] >= 60, "raport oblicza wynagrodzenie według stawki i premii")
+        status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"status": "Zakończone"})
+        check(status == 200, "doradca może zamknąć zlecenie")
+        status, worker_orders = worker.request("/orders")
+        check(status == 200 and not worker_orders, "zamknięte zlecenie znika z konta pracownika")
+        status, _ = advisor.request("/auth/logout", "POST", {})
+        check(status == 200, "doradca może bezpiecznie zakończyć sesję")
+        status, _ = advisor.request("/bootstrap")
+        check(status == 401, "wylogowana sesja nie ma już dostępu do API")
+        print("\nSystem check: PASS")
+    finally:
+        cleanup(marker)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (AssertionError, urllib.error.URLError, KeyError, OSError) as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
+        raise SystemExit(1)

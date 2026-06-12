@@ -1,0 +1,1600 @@
+#!/usr/bin/env python3
+import json
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import tempfile
+import time
+import uuid
+from datetime import date, datetime, timedelta
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FRONTEND = ROOT / "frontend"
+DATA_DIR = ROOT / "data"
+DB_PATH = DATA_DIR / "workshop.db"
+OCR_SOURCE = ROOT / "backend" / "recognize_document.m"
+OCR_BINARY = DATA_DIR / "recognize_document"
+PHOTO_DIR = DATA_DIR / "order_photos"
+MAX_ORDER_PHOTOS = 10
+MAX_PHOTO_SIZE = 15 * 1024 * 1024
+SESSION_COOKIE = "nova_session"
+SESSION_HOURS = 12
+PASSWORD_ITERATIONS = 310_000
+LOGIN_ATTEMPTS = {}
+ROLE_ADMIN = "admin"
+ROLE_ADVISOR = "advisor"
+ROLE_WORKER = "worker"
+ACTIVE_WORKER_STATUSES = ("Nowe", "Diagnostyka", "W realizacji", "Oczekuje na części")
+
+
+def password_hash(password, salt=None):
+    salt_bytes = bytes.fromhex(salt) if salt else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, PASSWORD_ITERATIONS)
+    return f"pbkdf2_sha256${PASSWORD_ITERATIONS}${salt_bytes.hex()}${digest.hex()}"
+
+
+def password_valid(password, encoded):
+    try:
+        algorithm, iterations, salt, expected = encoded.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iterations))
+        return hmac.compare_digest(digest.hex(), expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def valid_password(password):
+    return len(password) >= 10 and any(c.isalpha() for c in password) and any(c.isdigit() for c in password)
+
+
+def valid_credential(password, role):
+    if role == ROLE_ADMIN:
+        return valid_password(password)
+    return bool(re.fullmatch(r"\d{4}", password))
+
+
+def credential_error(role):
+    if role == ROLE_ADMIN:
+        return "Hasło administratora musi mieć co najmniej 10 znaków oraz zawierać literę i cyfrę"
+    return "PIN musi składać się dokładnie z 4 cyfr"
+
+
+def session_token_hash(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def worker_order_filter(alias="o"):
+    placeholders = ",".join("?" for _ in ACTIVE_WORKER_STATUSES)
+    return f"{alias}.employee_id=? AND {alias}.status IN ({placeholders})"
+
+
+def worker_order_params(user):
+    return [user["employee_id"], *ACTIVE_WORKER_STATUSES]
+
+
+class DataConflict(Exception):
+    def __init__(self, message, code, details=None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
+
+
+def normalized_person_name(value):
+    return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+
+
+def normalized_company_name(value):
+    return re.sub(r"[^\w]+", "", str(value or "").casefold(), flags=re.UNICODE)
+
+
+def normalized_nip(value):
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def normalized_vin(value):
+    return re.sub(r"[^A-HJ-NPR-Z0-9]", "", str(value or "").upper())
+
+
+def valid_image_bytes(data, content_type):
+    signatures = {
+        "image/jpeg": data.startswith(b"\xff\xd8\xff"),
+        "image/png": data.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/webp": data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+        "image/heic": len(data) > 12 and data[4:8] == b"ftyp",
+        "image/heif": len(data) > 12 and data[4:8] == b"ftyp",
+    }
+    return signatures.get(content_type, False)
+
+
+def purge_expired_order_photos(db):
+    expired = db.execute("""SELECT p.id,p.stored_name FROM order_photos p
+                            JOIN orders o ON o.id=p.order_id
+                            WHERE o.closed_at IS NOT NULL AND datetime(o.closed_at,'+30 days') <= datetime('now')""").fetchall()
+    for photo in expired:
+        try:
+            (PHOTO_DIR / Path(photo["stored_name"]).name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    if expired:
+        db.executemany("DELETE FROM order_photos WHERE id=?", [(photo["id"],) for photo in expired])
+
+
+def order_photo_rows(db, order_id):
+    photos = rows(db, "SELECT id,order_id,vehicle_id,original_name,content_type,size,created_at FROM order_photos WHERE order_id=? ORDER BY created_at,id", (order_id,))
+    for photo in photos:
+        photo["url"] = f"/api/order-photos/{photo['id']}"
+    return photos
+
+
+def connection():
+    db = sqlite3.connect(DB_PATH)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def rows(db, sql, params=()):
+    return [dict(row) for row in db.execute(sql, params).fetchall()]
+
+
+def ensure_ocr_binary():
+    if OCR_BINARY.exists() and OCR_BINARY.stat().st_mtime >= OCR_SOURCE.stat().st_mtime:
+        return
+    command = [
+        "xcrun", "clang", "-fobjc-arc", "-fblocks", str(OCR_SOURCE), "-o", str(OCR_BINARY),
+        "-framework", "Foundation", "-framework", "Vision", "-framework", "ImageIO",
+        "-framework", "CoreGraphics", "-framework", "CoreImage",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Nie udało się przygotować modułu OCR")
+
+
+def normalize_document_text(value):
+    return re.sub(r"\s+", " ", value.upper().replace("|", "I")).strip()
+
+
+def parse_registration_document(blocks):
+    source_blocks = [block for block in blocks if block.get("text")]
+    lines = [normalize_document_text(block.get("text", "")) for block in source_blocks]
+    full_text = "\n".join(lines)
+    entries = [
+        {
+            "text": line,
+            "x": float(block.get("x", 0)),
+            "y": float(block.get("y", 0)),
+            "width": float(block.get("width", 0)),
+            "height": float(block.get("height", 0)),
+        }
+        for block, line in zip(source_blocks, lines)
+    ]
+
+    def spatial_value(code_pattern):
+        for entry in entries:
+            inline = re.match(rf"^{code_pattern}\s+(.+)$", entry["text"])
+            if inline:
+                return inline.group(1).strip(" .:-")
+
+        labels = [entry for entry in entries if re.match(rf"^{code_pattern}\s*$", entry["text"])]
+        for label in labels:
+            label_center = label["y"] + label["height"] / 2
+            candidates = []
+            for entry in entries:
+                if entry is label or re.match(r"^[A-Z](?:[.,]?\d+)?[.:]?$", entry["text"]):
+                    continue
+                entry_center = entry["y"] + entry["height"] / 2
+                vertical_distance = abs(entry_center - label_center)
+                right_edge = label["x"] + label["width"]
+                if entry["x"] >= right_edge - 0.012 and vertical_distance <= max(0.035, label["height"] * 1.8):
+                    candidates.append((entry["x"] - right_edge + vertical_distance * 4, entry["text"]))
+            if candidates:
+                return min(candidates, key=lambda item: item[0])[1].strip(" .:-")
+        return ""
+
+    vin_sources = lines + [re.sub(r"[^A-HJ-NPR-Z0-9]", "", line) for line in lines]
+    vin_matches = []
+    for source in vin_sources:
+        vin_matches.extend(re.findall(r"\b[A-HJ-NPR-Z0-9]{17}\b", source))
+    vin = vin_matches[0] if vin_matches else ""
+    if not vin:
+        candidate = re.sub(r"[^A-HJ-NPR-Z0-9]", "", spatial_value(r"E[.:]?") or "")
+        vin = candidate if len(candidate) == 17 else ""
+
+    registration = ""
+    registration_pattern = re.compile(r"\b[A-Z]{1,3}[ -]?[A-Z0-9]{4,6}\b")
+    ignored = {"EUROPEJSKA", "POLSKA", "REJESTRACYJNY", "CERTIFICATE", "REGISTRATION"}
+    candidates = []
+    for block, line in zip(source_blocks, lines):
+        for match in registration_pattern.findall(line):
+            compact = re.sub(r"\s+", " ", match).strip()
+            if any(character.isdigit() for character in compact) and not any(word in compact for word in ignored) and compact != vin:
+                candidates.append((float(block.get("y", 0)), compact))
+    likely = [item for item in candidates if 0.42 <= item[0] <= 0.62]
+    if likely:
+        registration = max(likely, key=lambda item: item[0])[1]
+    elif candidates:
+        registration = candidates[0][1]
+
+    field_a = spatial_value(r"A[.:]?")
+    field_a_match = registration_pattern.search(field_a)
+    if field_a_match and any(character.isdigit() for character in field_a_match.group(0)):
+        registration = field_a_match.group(0).strip()
+
+    def after_code(pattern):
+        for line in lines:
+            match = re.search(pattern, line)
+            if match:
+                return match.group(1).strip(" .:-")
+        return ""
+
+    make = after_code(r"D[.,]?1\s+(.+)$") or spatial_value(r"D[.,]?1")
+    type_variant = after_code(r"D[.,]?2\s+(.+)$") or spatial_value(r"D[.,]?2")
+    model = after_code(r"D[.,]?[3S]\s+(.+)$") or spatial_value(r"D[.,]?[3S]")
+    engine = after_code(r"P[.,]?1\s+([0-9][0-9 .]*)$") or spatial_value(r"P[.,]?1")
+    first_registration = after_code(r"B[.:]?\s+(.+)$") or spatial_value(r"B[.:]?")
+    year_match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", first_registration)
+    year = year_match.group(1) if year_match and 1886 <= int(year_match.group(1)) <= date.today().year + 1 else ""
+    if not year:
+        document_dates = []
+        for day_value, month_value, year_value in re.findall(r"(?<!\d)(\d{2})[./-](\d{2})[./-]((?:19|20)\d{2})(?!\d)", full_text):
+            try:
+                parsed_date = date(int(year_value), int(month_value), int(day_value))
+                if 1886 <= parsed_date.year <= date.today().year + 1:
+                    document_dates.append(parsed_date)
+            except ValueError:
+                continue
+        if document_dates:
+            year = str(min(document_dates).year)
+    if engine:
+        engine = re.sub(r"\D", "", engine)
+    if type_variant in {"---", "--", "-"}:
+        type_variant = ""
+    model = re.sub(r"[^A-Z0-9 /.-]", "", model).strip()
+
+    confidence_values = [float(block.get("confidence", 0)) for block in blocks]
+    return {
+        "registration": registration,
+        "make": make,
+        "model": model,
+        "type_variant": type_variant,
+        "engine_capacity": engine,
+        "year": year,
+        "vin": vin,
+        "confidence": round(sum(confidence_values) / len(confidence_values), 2) if confidence_values else 0,
+        "raw_text": full_text,
+    }
+
+
+def init_db():
+    DATA_DIR.mkdir(exist_ok=True)
+    with connection() as db:
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS clients (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                phone TEXT DEFAULT '',
+                email TEXT DEFAULT '',
+                company TEXT DEFAULT '',
+                nip TEXT DEFAULT '',
+                preferred_payment TEXT DEFAULT 'Karta',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS vehicles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id INTEGER NOT NULL REFERENCES clients(id),
+                registration TEXT NOT NULL UNIQUE,
+                make TEXT NOT NULL,
+                model TEXT NOT NULL,
+                year INTEGER,
+                vin TEXT DEFAULT '',
+                engine_capacity INTEGER,
+                mileage INTEGER DEFAULT 0,
+                notes TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS employees (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                color TEXT NOT NULL,
+                hourly_rate REAL NOT NULL DEFAULT 0,
+                labor_commission REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS app_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('admin','advisor','worker')),
+                employee_id INTEGER REFERENCES employees(id) ON DELETE SET NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                password_changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS app_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_hash TEXT NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                csrf_token TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                number TEXT UNIQUE,
+                client_id INTEGER NOT NULL REFERENCES clients(id),
+                vehicle_id INTEGER NOT NULL REFERENCES vehicles(id),
+                employee_id INTEGER REFERENCES employees(id),
+                title TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'Nowe',
+                priority TEXT NOT NULL DEFAULT 'Normalny',
+                due_at TEXT,
+                labor_net REAL DEFAULT 0,
+                parts_net REAL DEFAULT 0,
+                intake_mileage INTEGER DEFAULT 0,
+                fuel_level TEXT DEFAULT '1/2',
+                keys_count INTEGER DEFAULT 1,
+                documents TEXT DEFAULT '',
+                vehicle_condition TEXT DEFAULT '',
+                customer_request TEXT DEFAULT '',
+                consent_work INTEGER DEFAULT 1,
+                consent_test_drive INTEGER DEFAULT 1,
+                consent_price_change INTEGER DEFAULT 1,
+                consent_pickup INTEGER DEFAULT 1,
+                released_at TEXT,
+                release_notes TEXT DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS order_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('service','part')),
+                name TEXT NOT NULL,
+                sku TEXT DEFAULT '',
+                quantity REAL NOT NULL DEFAULT 1,
+                unit_price REAL NOT NULL DEFAULT 0,
+                purchase_price REAL NOT NULL DEFAULT 0,
+                notes TEXT DEFAULT '',
+                position INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS order_photos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                vehicle_id INTEGER NOT NULL REFERENCES vehicles(id),
+                original_name TEXT NOT NULL,
+                stored_name TEXT NOT NULL UNIQUE,
+                content_type TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TRIGGER IF NOT EXISTS order_photos_limit
+            BEFORE INSERT ON order_photos
+            WHEN (SELECT COUNT(*) FROM order_photos WHERE order_id=NEW.order_id) >= 10
+            BEGIN
+                SELECT RAISE(ABORT, 'PHOTO_LIMIT');
+            END;
+            CREATE TABLE IF NOT EXISTS appointments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id INTEGER NOT NULL REFERENCES clients(id),
+                vehicle_id INTEGER NOT NULL REFERENCES vehicles(id),
+                employee_id INTEGER REFERENCES employees(id),
+                title TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Potwierdzona',
+                notes TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS inventory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sku TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                warehouse TEXT NOT NULL DEFAULT 'Główny',
+                location TEXT DEFAULT '',
+                quantity REAL NOT NULL DEFAULT 0,
+                reserved REAL NOT NULL DEFAULT 0,
+                min_quantity REAL NOT NULL DEFAULT 0,
+                purchase_price REAL NOT NULL DEFAULT 0,
+                sale_price REAL NOT NULL DEFAULT 0,
+                barcode TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS tires (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id INTEGER NOT NULL REFERENCES clients(id),
+                vehicle_id INTEGER NOT NULL REFERENCES vehicles(id),
+                season TEXT NOT NULL,
+                size TEXT NOT NULL,
+                brand TEXT DEFAULT '',
+                tread_front REAL DEFAULT 0,
+                tread_rear REAL DEFAULT 0,
+                location TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'W magazynie',
+                stored_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS invoices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                number TEXT NOT NULL UNIQUE,
+                client_id INTEGER NOT NULL REFERENCES clients(id),
+                order_id INTEGER REFERENCES orders(id),
+                kind TEXT NOT NULL DEFAULT 'FV',
+                issued_at TEXT NOT NULL,
+                due_at TEXT NOT NULL,
+                net REAL NOT NULL,
+                vat REAL NOT NULL DEFAULT 23,
+                status TEXT NOT NULL DEFAULT 'Do zapłaty',
+                currency TEXT NOT NULL DEFAULT 'PLN'
+            );
+            CREATE TABLE IF NOT EXISTS purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                number TEXT NOT NULL,
+                supplier TEXT NOT NULL,
+                issued_at TEXT NOT NULL,
+                net REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Zaksięgowana'
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id INTEGER NOT NULL REFERENCES clients(id),
+                phone TEXT NOT NULL,
+                body TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'Serwis',
+                status TEXT NOT NULL DEFAULT 'Wysłano',
+                sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        user_table_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='app_users'").fetchone()[0]
+        if "'worker'" not in user_table_sql:
+            db.commit()
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.executescript("""
+                DROP TABLE IF EXISTS app_sessions;
+                CREATE TABLE app_users_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('admin','advisor','worker')),
+                    employee_id INTEGER REFERENCES employees(id) ON DELETE SET NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    password_changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO app_users_new(id,username,password_hash,display_name,role,employee_id,active,created_at,password_changed_at)
+                SELECT id,username,password_hash,display_name,role,employee_id,active,created_at,password_changed_at FROM app_users;
+                DROP TABLE app_users;
+                ALTER TABLE app_users_new RENAME TO app_users;
+                CREATE TABLE app_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                    csrf_token TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            db.commit()
+            db.execute("PRAGMA foreign_keys=ON")
+        existing_columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
+        migrations = {
+            "intake_mileage": "INTEGER DEFAULT 0",
+            "fuel_level": "TEXT DEFAULT '1/2'",
+            "keys_count": "INTEGER DEFAULT 1",
+            "documents": "TEXT DEFAULT ''",
+            "vehicle_condition": "TEXT DEFAULT ''",
+            "customer_request": "TEXT DEFAULT ''",
+            "consent_work": "INTEGER DEFAULT 1",
+            "consent_test_drive": "INTEGER DEFAULT 1",
+            "consent_price_change": "INTEGER DEFAULT 1",
+            "consent_pickup": "INTEGER DEFAULT 1",
+            "released_at": "TEXT",
+            "release_notes": "TEXT DEFAULT ''",
+            "closed_at": "TEXT",
+        }
+        for column, definition in migrations.items():
+            if column not in existing_columns:
+                db.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
+        db.execute("""UPDATE orders SET closed_at=COALESCE(closed_at,created_at)
+                      WHERE status IN ('Zakończone','Anulowane') AND closed_at IS NULL""")
+        vehicle_columns = {row[1] for row in db.execute("PRAGMA table_info(vehicles)")}
+        if "engine_capacity" not in vehicle_columns:
+            db.execute("ALTER TABLE vehicles ADD COLUMN engine_capacity INTEGER")
+        employee_columns = {row[1] for row in db.execute("PRAGMA table_info(employees)")}
+        if "hourly_rate" not in employee_columns:
+            db.execute("ALTER TABLE employees ADD COLUMN hourly_rate REAL NOT NULL DEFAULT 0")
+        if "labor_commission" not in employee_columns:
+            db.execute("ALTER TABLE employees ADD COLUMN labor_commission REAL NOT NULL DEFAULT 0")
+        order_item_columns = {row[1] for row in db.execute("PRAGMA table_info(order_items)")}
+        if "purchase_price" not in order_item_columns:
+            db.execute("ALTER TABLE order_items ADD COLUMN purchase_price REAL NOT NULL DEFAULT 0")
+        db.execute("""UPDATE order_items
+                      SET purchase_price=COALESCE((SELECT purchase_price FROM inventory WHERE inventory.sku=order_items.sku),0)
+                      WHERE kind='part' AND purchase_price=0 AND TRIM(sku)<>''""")
+        PHOTO_DIR.mkdir(parents=True, exist_ok=True)
+        purge_expired_order_photos(db)
+        if os.environ.get("LOAD_DEMO_DATA") == "1" and db.execute("SELECT COUNT(*) FROM clients").fetchone()[0] == 0:
+            seed(db)
+        if db.execute("SELECT COUNT(*) FROM order_items").fetchone()[0] == 0:
+            seed_order_items(db)
+        db.execute("""UPDATE order_items
+                      SET purchase_price=COALESCE((SELECT purchase_price FROM inventory WHERE inventory.sku=order_items.sku),0)
+                      WHERE kind='part' AND purchase_price=0 AND TRIM(sku)<>''""")
+        db.execute("DELETE FROM app_sessions WHERE datetime(expires_at) <= datetime('now')")
+        if db.execute("SELECT COUNT(*) FROM app_users").fetchone()[0] == 0:
+            initial_password = os.environ.get("INITIAL_ADMIN_PASSWORD") or f"Nova-{secrets.token_urlsafe(9)}"
+            db.execute("INSERT INTO app_users(username,password_hash,display_name,role) VALUES(?,?,?,?)", (
+                "admin", password_hash(initial_password), "Administrator", ROLE_ADMIN,
+            ))
+            credential_file = DATA_DIR / "initial-admin.txt"
+            credential_file.write_text(f"login: admin\npassword: {initial_password}\n", encoding="utf-8")
+            os.chmod(credential_file, 0o600)
+
+
+def seed(db):
+    today = date.today()
+    clients = [
+        ("Jan Kowalski", "+48 501 234 987", "jan.kowalski@example.pl", "", "", "Karta"),
+        ("Marta Nowak", "+48 602 448 120", "m.nowak@example.pl", "Nowak Design", "5219988776", "Przelew 14 dni"),
+        ("ALMOT Logistics Sp. z o.o.", "+48 509 880 221", "flota@almot.pl", "ALMOT Logistics", "5252911044", "Przelew 30 dni"),
+        ("Piotr Zieliński", "+48 696 220 110", "p.zielinski@example.pl", "", "", "Gotówka"),
+        ("Karolina Wiśniewska", "+48 533 771 884", "karolina.w@example.pl", "", "", "Karta"),
+    ]
+    db.executemany("INSERT INTO clients(name,phone,email,company,nip,preferred_payment) VALUES(?,?,?,?,?,?)", clients)
+    vehicles = [
+        (1, "WA 8K221", "Volkswagen", "Passat", 2019, "WVWZZZ3CZKE120021", 128400, "Klient prosi o kontakt przed dodatkowymi pracami"),
+        (2, "WI 4421M", "Toyota", "Corolla", 2021, "JTDBR32E102045120", 68420, ""),
+        (3, "WZ 9108F", "Ford", "Transit", 2020, "WF0XXXTTGXLM20811", 187220, "Auto flotowe 12/24"),
+        (3, "WZ 3112K", "Skoda", "Octavia", 2022, "TMBJG7NE8N0145021", 99210, "Auto flotowe 08/24"),
+        (4, "WX 73P02", "BMW", "320d", 2018, "WBA8C51070K883010", 156100, ""),
+        (5, "WB 2409A", "Kia", "Sportage", 2020, "U5YPH814GLL120801", 74200, ""),
+    ]
+    db.executemany("INSERT INTO vehicles(client_id,registration,make,model,year,vin,mileage,notes) VALUES(?,?,?,?,?,?,?,?)", vehicles)
+    db.executemany("INSERT INTO employees(name,role,color) VALUES(?,?,?)", [
+        ("Marek Lewandowski", "Mechanik", "#f36f45"),
+        ("Tomasz Wójcik", "Mechanik", "#4c8bf5"),
+        ("Anna Kamińska", "Doradca serwisowy", "#7b61ff"),
+        ("Kamil Dąbrowski", "Diagnosta", "#24a179"),
+    ])
+    orders = [
+        ("ZL/2026/0611/01", 1, 1, 1, "Wymiana rozrządu", "Komplet rozrządu z pompą wody", "W realizacji", "Wysoki", f"{today}T15:30", 780, 1240),
+        ("ZL/2026/0611/02", 2, 2, 2, "Przegląd okresowy", "Olej, filtry, kontrola układu hamulcowego", "Oczekuje na części", "Normalny", f"{today}T16:30", 420, 510),
+        ("ZL/2026/0611/03", 3, 3, 4, "Diagnostyka silnika", "Kontrolka check engine, spadek mocy", "Diagnostyka", "Pilny", f"{today}T13:00", 350, 0),
+        ("ZL/2026/0610/04", 4, 5, 1, "Hamulce przód", "Tarcze i klocki osi przedniej", "Gotowe do odbioru", "Normalny", f"{today}T12:00", 460, 980),
+        ("ZL/2026/0609/05", 5, 6, 2, "Serwis klimatyzacji", "Kontrola szczelności i uzupełnienie czynnika", "Zakończone", "Normalny", f"{today - timedelta(days=1)}T14:00", 390, 120),
+    ]
+    db.executemany("""INSERT INTO orders(number,client_id,vehicle_id,employee_id,title,description,status,priority,due_at,labor_net,parts_net)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""", orders)
+    appointments = [
+        (1, 1, 1, "Wymiana rozrządu", f"{today}T08:00", f"{today}T12:30", "W serwisie", ""),
+        (3, 3, 4, "Diagnostyka silnika", f"{today}T09:00", f"{today}T11:00", "W serwisie", ""),
+        (2, 2, 2, "Przegląd okresowy", f"{today}T11:30", f"{today}T14:30", "Potwierdzona", ""),
+        (4, 5, 1, "Hamulce przód", f"{today}T13:00", f"{today}T16:00", "Potwierdzona", ""),
+        (5, 6, 2, "Wymiana opon", f"{today + timedelta(days=1)}T08:30", f"{today + timedelta(days=1)}T10:00", "Potwierdzona", "Opony w przechowalni"),
+    ]
+    db.executemany("INSERT INTO appointments(client_id,vehicle_id,employee_id,title,starts_at,ends_at,status,notes) VALUES(?,?,?,?,?,?,?,?)", appointments)
+    stock = [
+        ("FIL-OLE-041", "Filtr oleju MANN W 712/95", "Filtry", "Główny", "A-02-04", 14, 3, 8, 24.50, 43.90, "5901234000412"),
+        ("OLE-5W30-1L", "Olej 5W-30 LongLife 1L", "Oleje", "Główny", "B-01-02", 9, 5, 12, 31.20, 54.90, "5901234001181"),
+        ("KLO-TRW-332", "Klocki hamulcowe TRW GDB1332", "Hamulce", "Główny", "C-04-01", 4, 1, 4, 132.00, 219.00, "5901234003327"),
+        ("TAR-ZIM-482", "Tarcza hamulcowa Zimmermann 150.3482", "Hamulce", "Główny", "C-05-03", 2, 2, 4, 188.00, 299.00, "5901234004829"),
+        ("PLY-HAM-05", "Płyn hamulcowy DOT4 0.5L", "Chemia", "Główny", "B-03-02", 18, 0, 10, 16.80, 31.90, "5901234005505"),
+        ("ROZ-INA-871", "Zestaw rozrządu INA 530 0871 30", "Silnik", "Główny", "D-01-01", 1, 1, 2, 689.00, 1049.00, "5901234008711"),
+    ]
+    db.executemany("""INSERT INTO inventory(sku,name,category,warehouse,location,quantity,reserved,min_quantity,purchase_price,sale_price,barcode)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""", stock)
+    tires = [
+        (1, 1, "Zimowe", "205/55 R16", "Continental", 6.1, 5.8, "R1-A-014", "W magazynie", str(today - timedelta(days=67))),
+        (2, 2, "Letnie", "225/45 R17", "Michelin", 5.2, 5.0, "R1-B-022", "W magazynie", str(today - timedelta(days=44))),
+        (5, 6, "Zimowe", "235/55 R18", "Nokian", 7.0, 6.8, "R2-C-008", "Przygotowane", str(today - timedelta(days=91))),
+        (3, 4, "Letnie", "205/60 R16", "Goodyear", 3.4, 3.1, "R2-A-031", "W magazynie", str(today - timedelta(days=33))),
+    ]
+    db.executemany("""INSERT INTO tires(client_id,vehicle_id,season,size,brand,tread_front,tread_rear,location,status,stored_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""", tires)
+    invoices = [
+        ("FV/2026/06/118", 4, 4, "FV", str(today), str(today), 1440, 23, "Opłacona", "PLN"),
+        ("FV/2026/06/117", 3, None, "FV", str(today - timedelta(days=1)), str(today + timedelta(days=29)), 5280, 23, "Do zapłaty", "PLN"),
+        ("PF/2026/06/401", 5, 5, "Paragon", str(today - timedelta(days=1)), str(today - timedelta(days=1)), 510, 23, "Opłacona", "PLN"),
+        ("FV/2026/05/991", 2, None, "FV", str(today - timedelta(days=18)), str(today - timedelta(days=4)), 890, 23, "Po terminie", "PLN"),
+    ]
+    db.executemany("INSERT INTO invoices(number,client_id,order_id,kind,issued_at,due_at,net,vat,status,currency) VALUES(?,?,?,?,?,?,?,?,?,?)", invoices)
+    db.executemany("INSERT INTO purchases(number,supplier,issued_at,net,status) VALUES(?,?,?,?,?)", [
+        ("FZ/IC/883102", "Inter Cars S.A.", str(today - timedelta(days=1)), 3480.20, "Zaksięgowana"),
+        ("FZ/OP/22018", "Opony Polska", str(today - timedelta(days=4)), 6120.00, "Do zapłaty"),
+    ])
+    db.executemany("INSERT INTO messages(client_id,phone,body,kind,status,sent_at) VALUES(?,?,?,?,?,?)", [
+        (4, "+48 696 220 110", "Dzień dobry, Państwa BMW jest gotowe do odbioru. Zapraszamy do 18:00.", "Gotowe do odbioru", "Dostarczono", f"{today} 11:42:00"),
+        (2, "+48 602 448 120", "Przypominamy o dzisiejszej wizycie o 11:30. Auto Centrum Nova.", "Przypomnienie", "Dostarczono", f"{today} 08:02:00"),
+    ])
+
+
+def seed_order_items(db):
+    examples = {
+        "ZL/2026/0611/01": [("service", "Wymiana zestawu rozrządu", "", 1, 780), ("part", "Zestaw rozrządu INA", "ROZ-INA-871", 1, 1049), ("part", "Pompa wody", "POM-HEP-201", 1, 191)],
+        "ZL/2026/0611/02": [("service", "Przegląd okresowy", "", 1, 420), ("part", "Olej 5W-30 LongLife 1L", "OLE-5W30-1L", 5, 54.90), ("part", "Komplet filtrów", "FIL-KPL-041", 1, 235.50)],
+        "ZL/2026/0611/03": [("service", "Diagnostyka komputerowa", "", 1, 350)],
+        "ZL/2026/0610/04": [("service", "Wymiana tarcz i klocków osi przedniej", "", 1, 460), ("part", "Tarcza hamulcowa Zimmermann", "TAR-ZIM-482", 2, 299), ("part", "Klocki hamulcowe TRW", "KLO-TRW-332", 1, 382)],
+        "ZL/2026/0609/05": [("service", "Serwis klimatyzacji", "", 1, 390), ("part", "Czynnik klimatyzacji", "KLIMA-R1234", 1, 120)],
+    }
+    for number, items in examples.items():
+        order = db.execute("SELECT id FROM orders WHERE number=?", (number,)).fetchone()
+        if not order:
+            continue
+        db.executemany(
+            "INSERT INTO order_items(order_id,kind,name,sku,quantity,unit_price,position) VALUES(?,?,?,?,?,?,?)",
+            [(order[0], kind, name, sku, quantity, price, position) for position, (kind, name, sku, quantity, price) in enumerate(items)],
+        )
+
+
+def joined_orders(db, where="", params=()):
+    return rows(db, f"""
+        SELECT o.*, c.name client_name, c.phone client_phone, c.email client_email,
+               c.company client_company, c.nip client_nip,
+               v.registration, v.make, v.model, v.year, v.vin, v.mileage vehicle_mileage,
+               v.notes vehicle_notes, e.name employee_name, e.color employee_color,
+               ROUND(o.labor_net + o.parts_net, 2) net_total
+        FROM orders o
+        JOIN clients c ON c.id=o.client_id
+        JOIN vehicles v ON v.id=o.vehicle_id
+        LEFT JOIN employees e ON e.id=o.employee_id
+        {where} ORDER BY CASE o.status WHEN 'Pilne' THEN 0 ELSE 1 END, o.due_at, o.id DESC
+    """, params)
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(FRONTEND), **kwargs)
+
+    def log_message(self, fmt, *args):
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {fmt % args}")
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+        super().end_headers()
+
+    def json_response(self, payload, status=HTTPStatus.OK, extra_headers=None):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def commit_response(self, db, payload, status=HTTPStatus.OK, extra_headers=None):
+        db.commit()
+        return self.json_response(payload, status, extra_headers)
+
+    def cookie_value(self, name):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except Exception:
+            return ""
+        return cookie[name].value if name in cookie else ""
+
+    def current_user(self):
+        token = self.cookie_value(SESSION_COOKIE)
+        if not token:
+            return None
+        with connection() as db:
+            session = db.execute("""SELECT s.csrf_token,s.expires_at,u.id,u.username,u.display_name,u.role,u.employee_id,u.active
+                                    FROM app_sessions s JOIN app_users u ON u.id=s.user_id
+                                    WHERE s.token_hash=? AND datetime(s.expires_at)>datetime('now')""", (session_token_hash(token),)).fetchone()
+            if not session or not session["active"]:
+                return None
+            db.execute("UPDATE app_sessions SET last_seen_at=CURRENT_TIMESTAMP WHERE token_hash=?", (session_token_hash(token),))
+            return dict(session)
+
+    def require_access(self, path, method):
+        user = self.current_user()
+        if not user:
+            self.json_response({"error": "Wymagane jest zalogowanie", "code": "AUTH_REQUIRED"}, HTTPStatus.UNAUTHORIZED)
+            return None
+        if method in {"POST", "PATCH", "DELETE"}:
+            supplied = self.headers.get("X-CSRF-Token", "")
+            if not supplied or not hmac.compare_digest(supplied, user["csrf_token"]):
+                self.json_response({"error": "Sesja formularza wygasła. Odśwież stronę.", "code": "CSRF_FAILED"}, HTTPStatus.FORBIDDEN)
+                return None
+        if user["role"] == ROLE_ADMIN:
+            return user
+        allowed = False
+        operational_get = (
+            path in {"/api/bootstrap", "/api/orders", "/api/appointments", "/api/clients", "/api/inventory", "/api/search"}
+            or bool(re.fullmatch(r"/api/orders/\d+", path))
+            or bool(re.fullmatch(r"/api/clients/\d+", path))
+            or bool(re.fullmatch(r"/api/order-photos/\d+", path))
+        )
+        if user["role"] == ROLE_ADVISOR:
+            if method == "GET":
+                allowed = operational_get
+            elif method == "POST":
+                allowed = path in {"/api/auth/logout", "/api/clients", "/api/vehicles", "/api/orders", "/api/appointments", "/api/inventory", "/api/scan/document"} or bool(re.fullmatch(r"/api/orders/\d+/photos", path))
+            elif method == "PATCH":
+                allowed = bool(re.fullmatch(r"/api/orders/\d+", path) or re.fullmatch(r"/api/inventory/\d+", path))
+            elif method == "DELETE":
+                allowed = bool(re.fullmatch(r"/api/orders/\d+/photos/\d+", path))
+        elif user["role"] == ROLE_WORKER:
+            if method == "GET":
+                allowed = operational_get
+            elif method == "POST":
+                allowed = path == "/api/auth/logout" or bool(re.fullmatch(r"/api/orders/\d+/photos", path))
+            elif method == "PATCH":
+                allowed = bool(re.fullmatch(r"/api/orders/\d+", path))
+            elif method == "DELETE":
+                allowed = bool(re.fullmatch(r"/api/orders/\d+/photos/\d+", path))
+        if not allowed:
+            self.json_response({"error": "Brak uprawnień do tej operacji", "code": "FORBIDDEN"}, HTTPStatus.FORBIDDEN)
+            return None
+        return user
+
+    def session_cookie(self, token, max_age=SESSION_HOURS * 3600):
+        secure = "; Secure" if os.environ.get("COOKIE_SECURE") == "1" else ""
+        return f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+
+    def body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/auth/me":
+            user = self.current_user()
+            if not user:
+                return self.json_response({"error": "Wymagane jest zalogowanie", "code": "AUTH_REQUIRED"}, HTTPStatus.UNAUTHORIZED)
+            return self.json_response({"user": {key: user[key] for key in ("id", "username", "display_name", "role", "employee_id")}, "csrf_token": user["csrf_token"]})
+        if parsed.path.startswith("/api/order-photos/"):
+            if not self.require_access(parsed.path, "GET"):
+                return
+            return self.serve_order_photo(parsed.path)
+        if parsed.path.startswith("/api/"):
+            if not self.require_access(parsed.path, "GET"):
+                return
+            return self.api_get(parsed.path, parse_qs(parsed.query))
+        if parsed.path not in ("/", "/index.html") and not (FRONTEND / parsed.path.lstrip("/")).exists():
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/"):
+            if parsed.path == "/api/auth/login":
+                return self.login(self.body())
+            if not self.require_access(parsed.path, "POST"):
+                return
+            if parsed.path == "/api/auth/logout":
+                return self.logout()
+            if parsed.path == "/api/scan/document":
+                return self.scan_document()
+            if re.fullmatch(r"/api/orders/\d+/photos", parsed.path):
+                return self.upload_order_photo(parsed.path)
+            return self.api_post(parsed.path, self.body())
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/") and not self.require_access(parsed.path, "DELETE"):
+            return
+        match = re.fullmatch(r"/api/orders/(\d+)/photos/(\d+)", parsed.path)
+        if match:
+            return self.delete_order_photo(int(match.group(1)), int(match.group(2)))
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def login(self, data):
+        ip = self.client_address[0]
+        now = time.time()
+        username = str(data.get("username", "")).strip()
+        attempt_key = f"{ip}:{username.casefold()}"
+        attempts = [stamp for stamp in LOGIN_ATTEMPTS.get(attempt_key, []) if now - stamp < 900]
+        if len(attempts) >= 5:
+            return self.json_response({"error": "Zbyt wiele prób logowania. Spróbuj ponownie za 15 minut.", "code": "LOGIN_RATE_LIMIT"}, HTTPStatus.TOO_MANY_REQUESTS)
+        password = str(data.get("password", ""))
+        with connection() as db:
+            user = db.execute("SELECT * FROM app_users WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+            valid = bool(user and user["active"] and password_valid(password, user["password_hash"]))
+            if not valid:
+                attempts.append(now)
+                LOGIN_ATTEMPTS[attempt_key] = attempts
+                time.sleep(0.15)
+                return self.json_response({"error": "Nieprawidłowy login lub hasło", "code": "LOGIN_FAILED"}, HTTPStatus.UNAUTHORIZED)
+            LOGIN_ATTEMPTS.pop(attempt_key, None)
+            token = secrets.token_urlsafe(32)
+            csrf = secrets.token_urlsafe(24)
+            expires_at = (datetime.now() + timedelta(hours=SESSION_HOURS)).isoformat(timespec="seconds")
+            db.execute("DELETE FROM app_sessions WHERE user_id=? OR datetime(expires_at)<=datetime('now')", (user["id"],))
+            db.execute("INSERT INTO app_sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)", (session_token_hash(token), user["id"], csrf, expires_at))
+            payload = {"user": {key: user[key] for key in ("id", "username", "display_name", "role", "employee_id")}, "csrf_token": csrf}
+            return self.commit_response(db, payload, extra_headers={"Set-Cookie": self.session_cookie(token)})
+
+    def logout(self):
+        token = self.cookie_value(SESSION_COOKIE)
+        if token:
+            with connection() as db:
+                db.execute("DELETE FROM app_sessions WHERE token_hash=?", (session_token_hash(token),))
+                db.commit()
+        return self.json_response({"message": "Wylogowano"}, extra_headers={"Set-Cookie": self.session_cookie("", 0)})
+
+    def serve_order_photo(self, path):
+        match = re.fullmatch(r"/api/order-photos/(\d+)", path)
+        if not match:
+            return self.json_response({"error": "Nie znaleziono zdjęcia"}, 404)
+        with connection() as db:
+            purge_expired_order_photos(db)
+            user = self.current_user()
+            sql = """SELECT p.stored_name,p.content_type,p.size FROM order_photos p
+                     JOIN orders o ON o.id=p.order_id WHERE p.id=?"""
+            params = [int(match.group(1))]
+            if user["role"] == ROLE_WORKER:
+                sql += f" AND {worker_order_filter('o')}"
+                params.extend(worker_order_params(user))
+            photo = db.execute(sql, params).fetchone()
+            if not photo:
+                return self.json_response({"error": "Zdjęcie wygasło lub zostało usunięte"}, 404)
+            file_path = PHOTO_DIR / Path(photo["stored_name"]).name
+            if not file_path.is_file():
+                return self.json_response({"error": "Brak pliku zdjęcia"}, 404)
+            data = file_path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", photo["content_type"])
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def upload_order_photo(self, path):
+        order_id = int(path.split("/")[3])
+        length = int(self.headers.get("Content-Length", 0))
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].lower()
+        suffixes = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/heic": ".heic", "image/heif": ".heif"}
+        if length <= 0 or length > MAX_PHOTO_SIZE:
+            return self.json_response({"error": "Zdjęcie jest puste lub większe niż 15 MB"}, 400)
+        if content_type not in suffixes:
+            return self.json_response({"error": "Dozwolone są zdjęcia JPEG, PNG, WebP oraz HEIC"}, 400)
+        image_data = self.rfile.read(length)
+        if not valid_image_bytes(image_data, content_type):
+            return self.json_response({"error": "Plik nie jest prawidłowym zdjęciem"}, 400)
+        with connection() as db:
+            purge_expired_order_photos(db)
+            user = self.current_user()
+            sql = "SELECT id,vehicle_id FROM orders o WHERE id=?"
+            params = [order_id]
+            if user["role"] == ROLE_WORKER:
+                sql += f" AND {worker_order_filter('o')}"
+                params.extend(worker_order_params(user))
+            order = db.execute(sql, params).fetchone()
+            if not order:
+                return self.json_response({"error": "Nie znaleziono zlecenia"}, 404)
+            count = db.execute("SELECT COUNT(*) FROM order_photos WHERE order_id=?", (order_id,)).fetchone()[0]
+            if count >= MAX_ORDER_PHOTOS:
+                return self.json_response({"error": "Do jednego zlecenia można dodać maksymalnie 10 zdjęć"}, HTTPStatus.CONFLICT)
+            stored_name = f"{uuid.uuid4().hex}{suffixes[content_type]}"
+            original_name = Path(unquote(self.headers.get("X-File-Name", "zdjecie"))).name[:180] or "zdjecie"
+            file_path = PHOTO_DIR / stored_name
+            try:
+                file_path.write_bytes(image_data)
+                cursor = db.execute("""INSERT INTO order_photos(order_id,vehicle_id,original_name,stored_name,content_type,size)
+                                     VALUES(?,?,?,?,?,?)""", (order_id, order["vehicle_id"], original_name, stored_name, content_type, length))
+            except sqlite3.IntegrityError as exc:
+                file_path.unlink(missing_ok=True)
+                if "PHOTO_LIMIT" in str(exc):
+                    return self.json_response({"error": "Do jednego zlecenia można dodać maksymalnie 10 zdjęć"}, HTTPStatus.CONFLICT)
+                raise
+            except Exception:
+                file_path.unlink(missing_ok=True)
+                raise
+            photo = db.execute("SELECT id,order_id,vehicle_id,original_name,content_type,size,created_at FROM order_photos WHERE id=?", (cursor.lastrowid,)).fetchone()
+            result = dict(photo)
+            result["url"] = f"/api/order-photos/{photo['id']}"
+            return self.commit_response(db, {"photo": result, "message": f"Dodano zdjęcie {count + 1}/10"}, 201)
+
+    def delete_order_photo(self, order_id, photo_id):
+        with connection() as db:
+            user = self.current_user()
+            sql = """SELECT p.stored_name FROM order_photos p JOIN orders o ON o.id=p.order_id
+                     WHERE p.id=? AND p.order_id=?"""
+            params = [photo_id, order_id]
+            if user["role"] == ROLE_WORKER:
+                sql += f" AND {worker_order_filter('o')}"
+                params.extend(worker_order_params(user))
+            photo = db.execute(sql, params).fetchone()
+            if not photo:
+                return self.json_response({"error": "Nie znaleziono zdjęcia"}, 404)
+            db.execute("DELETE FROM order_photos WHERE id=?", (photo_id,))
+            try:
+                (PHOTO_DIR / Path(photo["stored_name"]).name).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return self.commit_response(db, {"message": "Zdjęcie zostało usunięte"})
+
+    def scan_document(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length <= 0 or length > 20 * 1024 * 1024:
+            return self.json_response({"error": "Zdjęcie jest puste lub większe niż 20 MB"}, 400)
+        content_type = self.headers.get("Content-Type", "image/jpeg").split(";", 1)[0]
+        suffix = {"image/heic": ".heic", "image/heif": ".heic", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ".jpg")
+        temp_path = None
+        try:
+            ensure_ocr_binary()
+            with tempfile.NamedTemporaryFile(dir=DATA_DIR, suffix=suffix, delete=False) as image_file:
+                image_file.write(self.rfile.read(length))
+                temp_path = image_file.name
+            result = subprocess.run([str(OCR_BINARY), temp_path], capture_output=True, text=True, timeout=45)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or "Nie udało się rozpoznać dokumentu")
+            payload = json.loads(result.stdout)
+            parsed = parse_registration_document(payload.get("blocks", []))
+            parsed["message"] = "Dokument rozpoznany. Sprawdź dane przed zapisaniem."
+            return self.json_response(parsed)
+        except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            return self.json_response({"error": f"Rozpoznawanie nie powiodło się: {exc}"}, 422)
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    def do_PATCH(self):
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/"):
+            if not self.require_access(parsed.path, "PATCH"):
+                return
+            return self.api_patch(parsed.path, self.body())
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def api_get(self, path, query):
+        with connection() as db:
+            user = self.current_user()
+            if path == "/api/admin/reports":
+                today = date.today()
+                default_from = today.replace(day=1)
+                try:
+                    date_from = date.fromisoformat(query.get("from", [str(default_from)])[0])
+                    date_to = date.fromisoformat(query.get("to", [str(today)])[0])
+                except ValueError:
+                    return self.json_response({"error": "Nieprawidłowy zakres dat"}, 400)
+                if date_from > date_to:
+                    return self.json_response({"error": "Data początkowa nie może być późniejsza niż końcowa"}, 400)
+                if (date_to - date_from).days > 1095:
+                    return self.json_response({"error": "Jednorazowy raport może obejmować maksymalnie 3 lata"}, 400)
+                employee_raw = query.get("employee_id", [""])[0]
+                try:
+                    employee_id = int(employee_raw) if employee_raw else None
+                except ValueError:
+                    return self.json_response({"error": "Nieprawidłowy pracownik"}, 400)
+                clauses = ["substr(o.created_at,1,10) BETWEEN ? AND ?"]
+                params = [str(date_from), str(date_to)]
+                if employee_id:
+                    clauses.append("o.employee_id=?")
+                    params.append(employee_id)
+                where = " AND ".join(clauses)
+                report_orders = rows(db, f"""
+                    SELECT o.id,o.number,substr(o.created_at,1,10) created_date,o.status,o.title,
+                           c.name client_name,v.registration,COALESCE(e.name,'Nieprzypisany') employee_name,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity ELSE 0 END),0),2) labor_units,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity*oi.unit_price ELSE 0 END),0),2) labor_revenue,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='part' THEN oi.quantity*oi.purchase_price ELSE 0 END),0),2) parts_cost,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='part' THEN oi.quantity*oi.unit_price ELSE 0 END),0),2) parts_revenue,
+                           ROUND(COALESCE(SUM(oi.quantity*oi.unit_price),0),2) total_revenue,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity ELSE 0 END),0)*COALESCE(e.hourly_rate,0)
+                             + COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity*oi.unit_price ELSE 0 END),0)*COALESCE(e.labor_commission,0)/100,2) estimated_earnings
+                    FROM orders o JOIN clients c ON c.id=o.client_id JOIN vehicles v ON v.id=o.vehicle_id
+                    LEFT JOIN employees e ON e.id=o.employee_id LEFT JOIN order_items oi ON oi.order_id=o.id
+                    WHERE {where} GROUP BY o.id ORDER BY o.created_at DESC,o.id DESC
+                """, params)
+                employee_rows = rows(db, f"""
+                    SELECT COALESCE(e.id,0) employee_id,COALESCE(e.name,'Nieprzypisany') employee_name,
+                           COALESCE(e.role,'Brak przypisania') employee_role,COALESCE(e.hourly_rate,0) hourly_rate,
+                           COALESCE(e.labor_commission,0) labor_commission,COUNT(DISTINCT o.id) order_count,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity ELSE 0 END),0),2) labor_units,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity*oi.unit_price ELSE 0 END),0),2) labor_revenue,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='part' THEN oi.quantity*oi.unit_price ELSE 0 END),0),2) parts_revenue,
+                           ROUND(COALESCE(SUM(oi.quantity*oi.unit_price),0),2) total_revenue,
+                           ROUND(COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity ELSE 0 END),0)*COALESCE(e.hourly_rate,0)
+                             + COALESCE(SUM(CASE WHEN oi.kind='service' THEN oi.quantity*oi.unit_price ELSE 0 END),0)*COALESCE(e.labor_commission,0)/100,2) estimated_earnings
+                    FROM orders o LEFT JOIN employees e ON e.id=o.employee_id LEFT JOIN order_items oi ON oi.order_id=o.id
+                    WHERE {where} GROUP BY o.employee_id ORDER BY total_revenue DESC,employee_name
+                """, params)
+                part_rows = rows(db, f"""
+                    SELECT COALESCE(NULLIF(oi.sku,''),'Bez SKU') sku,oi.name,
+                           ROUND(SUM(oi.quantity),2) quantity,COUNT(DISTINCT o.id) order_count,
+                           ROUND(SUM(oi.quantity*oi.purchase_price),2) purchase_total,
+                           ROUND(SUM(oi.quantity*oi.unit_price),2) sales_total,
+                           ROUND(SUM(oi.quantity*(oi.unit_price-oi.purchase_price)),2) margin
+                    FROM order_items oi JOIN orders o ON o.id=oi.order_id
+                    WHERE oi.kind='part' AND {where}
+                    GROUP BY COALESCE(NULLIF(oi.sku,''),oi.name),oi.name ORDER BY sales_total DESC,oi.name
+                """, params)
+                service_rows = rows(db, f"""
+                    SELECT oi.name,ROUND(SUM(oi.quantity),2) labor_units,COUNT(DISTINCT o.id) order_count,
+                           ROUND(SUM(oi.quantity*oi.unit_price),2) revenue,
+                           ROUND(SUM(oi.quantity*oi.unit_price)/NULLIF(SUM(oi.quantity),0),2) average_rate
+                    FROM order_items oi JOIN orders o ON o.id=oi.order_id
+                    WHERE oi.kind='service' AND {where}
+                    GROUP BY oi.name ORDER BY revenue DESC,oi.name
+                """, params)
+                summary = {
+                    "order_count": len(report_orders),
+                    "labor_units": round(sum(item["labor_units"] for item in report_orders), 2),
+                    "labor_revenue": round(sum(item["labor_revenue"] for item in report_orders), 2),
+                    "parts_cost": round(sum(item["parts_cost"] for item in report_orders), 2),
+                    "parts_revenue": round(sum(item["parts_revenue"] for item in report_orders), 2),
+                    "total_revenue": round(sum(item["total_revenue"] for item in report_orders), 2),
+                }
+                summary["parts_margin"] = round(summary["parts_revenue"] - summary["parts_cost"], 2)
+                summary["employee_earnings"] = round(sum(item["estimated_earnings"] for item in employee_rows), 2)
+                summary["gross_margin"] = round(summary["labor_revenue"] + summary["parts_margin"] - summary["employee_earnings"], 2)
+                return self.json_response({
+                    "period": {"from": str(date_from), "to": str(date_to), "employee_id": employee_id},
+                    "summary": summary, "orders": report_orders, "employees": employee_rows,
+                    "parts": part_rows, "services": service_rows,
+                })
+            if path == "/api/admin/users":
+                return self.json_response(rows(db, """
+                    SELECT u.id,u.username,u.display_name,u.role,u.employee_id,u.active,u.created_at,
+                           e.name employee_name
+                    FROM app_users u LEFT JOIN employees e ON e.id=u.employee_id
+                    ORDER BY u.display_name,u.username
+                """))
+            if path == "/api/admin/employees":
+                return self.json_response(rows(db, """
+                    SELECT e.*,COUNT(DISTINCT u.id) user_count,COUNT(DISTINCT o.id) order_count
+                    FROM employees e
+                    LEFT JOIN app_users u ON u.employee_id=e.id
+                    LEFT JOIN orders o ON o.employee_id=e.id
+                    GROUP BY e.id ORDER BY e.name
+                """))
+            if path == "/api/bootstrap":
+                if user["role"] == ROLE_WORKER:
+                    active_filter = worker_order_filter("o")
+                    active_params = worker_order_params(user)
+                    return self.json_response({
+                        "employees": rows(db, "SELECT * FROM employees WHERE id=?", (user["employee_id"],)),
+                        "clients": rows(db, f"""SELECT DISTINCT c.* FROM clients c JOIN orders o ON o.client_id=c.id
+                                                WHERE {active_filter} ORDER BY c.name""", active_params),
+                        "vehicles": rows(db, f"""SELECT DISTINCT v.* FROM vehicles v JOIN orders o ON o.vehicle_id=v.id
+                                                 WHERE {active_filter} ORDER BY v.registration""", active_params),
+                        "today": str(date.today()),
+                    })
+                return self.json_response({
+                    "employees": rows(db, "SELECT * FROM employees ORDER BY name"),
+                    "clients": rows(db, "SELECT * FROM clients ORDER BY name"),
+                    "vehicles": rows(db, "SELECT * FROM vehicles ORDER BY registration"),
+                    "today": str(date.today()),
+                })
+            if path == "/api/dashboard":
+                today = str(date.today())
+                active = db.execute("SELECT COUNT(*) FROM orders WHERE status NOT IN ('Zakończone','Anulowane')").fetchone()[0]
+                ready = db.execute("SELECT COUNT(*) FROM orders WHERE status='Gotowe do odbioru'").fetchone()[0]
+                revenue = db.execute("SELECT COALESCE(SUM(net * (1 + vat/100)),0) FROM invoices WHERE issued_at=?", (today,)).fetchone()[0]
+                overdue = db.execute("SELECT COALESCE(SUM(net * (1 + vat/100)),0) FROM invoices WHERE status='Po terminie'").fetchone()[0]
+                low = db.execute("SELECT COUNT(*) FROM inventory WHERE quantity-reserved <= min_quantity").fetchone()[0]
+                appointments = rows(db, """
+                    SELECT a.*, c.name client_name, v.registration, v.make, v.model, e.name employee_name, e.color employee_color
+                    FROM appointments a JOIN clients c ON c.id=a.client_id JOIN vehicles v ON v.id=a.vehicle_id
+                    LEFT JOIN employees e ON e.id=a.employee_id WHERE substr(starts_at,1,10)=? ORDER BY starts_at
+                """, (today,))
+                recent = joined_orders(db, "WHERE substr(o.created_at,1,10) >= date('now','-14 day')")[:6]
+                statuses = rows(db, "SELECT status label, COUNT(*) value FROM orders GROUP BY status ORDER BY value DESC")
+                return self.json_response({"kpis": {"active": active, "ready": ready, "revenue": revenue, "overdue": overdue, "low_stock": low}, "appointments": appointments, "orders": recent, "statuses": statuses})
+            if path == "/api/orders":
+                q = query.get("q", [""])[0].strip()
+                status = query.get("status", [""])[0]
+                clauses, params = [], []
+                if q:
+                    clauses.append("(o.number LIKE ? OR c.name LIKE ? OR v.registration LIKE ? OR o.title LIKE ?)")
+                    params.extend([f"%{q}%"] * 4)
+                if status:
+                    clauses.append("o.status=?")
+                    params.append(status)
+                if user["role"] == ROLE_WORKER:
+                    clauses.append(worker_order_filter("o"))
+                    params.extend(worker_order_params(user))
+                where = "WHERE " + " AND ".join(clauses) if clauses else ""
+                result = joined_orders(db, where, params)
+                if user["role"] == ROLE_WORKER:
+                    for item in result:
+                        for key in ("labor_net", "parts_net", "net_total"):
+                            item.pop(key, None)
+                return self.json_response(result)
+            if path.startswith("/api/orders/"):
+                order_id = int(path.rsplit("/", 1)[1])
+                purge_expired_order_photos(db)
+                clauses = ["o.id=?"]
+                params = [order_id]
+                if user["role"] == ROLE_WORKER:
+                    clauses.append(worker_order_filter("o"))
+                    params.extend(worker_order_params(user))
+                order_list = joined_orders(db, "WHERE " + " AND ".join(clauses), params)
+                if not order_list:
+                    return self.json_response({"error": "Nie znaleziono zlecenia"}, 404)
+                order = order_list[0]
+                order["items"] = rows(db, "SELECT * FROM order_items WHERE order_id=? ORDER BY position,id", (order_id,))
+                order["photos"] = order_photo_rows(db, order_id)
+                order["photo_limit"] = MAX_ORDER_PHOTOS
+                if user["role"] == ROLE_WORKER:
+                    for key in ("labor_net", "parts_net", "net_total", "client_nip"):
+                        order.pop(key, None)
+                    for item in order["items"]:
+                        item.pop("unit_price", None)
+                        item.pop("purchase_price", None)
+                return self.json_response(order)
+            if path == "/api/clients":
+                if user["role"] == ROLE_WORKER:
+                    active_filter = worker_order_filter("o")
+                    result = rows(db, f"""
+                        SELECT c.id,c.name,c.phone,c.email,c.company,COUNT(DISTINCT o.vehicle_id) vehicle_count,
+                               COUNT(DISTINCT o.id) order_count,0 lifetime_value
+                        FROM clients c JOIN orders o ON o.client_id=c.id
+                        WHERE {active_filter} GROUP BY c.id ORDER BY c.name
+                    """, worker_order_params(user))
+                    return self.json_response(result)
+                result = rows(db, """
+                    SELECT c.*, COUNT(DISTINCT v.id) vehicle_count, COUNT(DISTINCT o.id) order_count,
+                           COALESCE(SUM(i.net * (1+i.vat/100)),0) lifetime_value
+                    FROM clients c LEFT JOIN vehicles v ON v.client_id=c.id LEFT JOIN orders o ON o.client_id=c.id
+                    LEFT JOIN invoices i ON i.client_id=c.id GROUP BY c.id ORDER BY c.name
+                """)
+                return self.json_response(result)
+            if path.startswith("/api/clients/"):
+                client_id = int(path.rsplit("/", 1)[1])
+                if user["role"] == ROLE_WORKER:
+                    active_filter = worker_order_filter("o")
+                    client = dict(db.execute(f"""SELECT DISTINCT c.id,c.name,c.phone,c.email,c.company
+                                                  FROM clients c JOIN orders o ON o.client_id=c.id
+                                                  WHERE c.id=? AND {active_filter}""", [client_id, *worker_order_params(user)]).fetchone() or {})
+                else:
+                    client = dict(db.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone() or {})
+                if not client:
+                    return self.json_response({"error": "Nie znaleziono klienta"}, 404)
+                if user["role"] == ROLE_WORKER:
+                    active_filter = worker_order_filter("o")
+                    params = [client_id, *worker_order_params(user)]
+                    client["vehicles"] = rows(db, f"""SELECT DISTINCT v.* FROM vehicles v JOIN orders o ON o.vehicle_id=v.id
+                                                        WHERE v.client_id=? AND {active_filter}""", params)
+                    client["orders"] = joined_orders(db, f"WHERE o.client_id=? AND {active_filter}", params)
+                    for item in client["orders"]:
+                        for key in ("labor_net", "parts_net", "net_total"):
+                            item.pop(key, None)
+                else:
+                    client["vehicles"] = rows(db, "SELECT * FROM vehicles WHERE client_id=?", (client_id,))
+                    client["orders"] = joined_orders(db, "WHERE o.client_id=?", (client_id,))
+                return self.json_response(client)
+            if path == "/api/appointments":
+                day = query.get("date", [str(date.today())])[0]
+                appointment_sql = """
+                    SELECT a.*, c.name client_name, c.phone, v.registration, v.make, v.model, e.name employee_name, e.color employee_color
+                    FROM appointments a JOIN clients c ON c.id=a.client_id JOIN vehicles v ON v.id=a.vehicle_id
+                    LEFT JOIN employees e ON e.id=a.employee_id WHERE substr(starts_at,1,10)=?
+                """
+                appointment_params = [day]
+                if user["role"] == ROLE_WORKER:
+                    appointment_sql += " AND a.employee_id=?"
+                    appointment_params.append(user["employee_id"])
+                appointment_sql += " ORDER BY starts_at"
+                data = rows(db, appointment_sql, appointment_params)
+                return self.json_response(data)
+            if path == "/api/inventory":
+                if user["role"] == ROLE_WORKER:
+                    return self.json_response(rows(db, """SELECT id,sku,name,category,warehouse,location,quantity,reserved,min_quantity,
+                                                           quantity-reserved available,barcode FROM inventory ORDER BY name"""))
+                return self.json_response(rows(db, "SELECT *, quantity-reserved available, ROUND((sale_price-purchase_price)/NULLIF(purchase_price,0)*100,1) markup FROM inventory ORDER BY name"))
+            if path == "/api/tires":
+                return self.json_response(rows(db, """
+                    SELECT t.*, c.name client_name, c.phone, v.registration, v.make, v.model
+                    FROM tires t JOIN clients c ON c.id=t.client_id JOIN vehicles v ON v.id=t.vehicle_id ORDER BY t.location
+                """))
+            if path == "/api/invoices":
+                return self.json_response(rows(db, """
+                    SELECT i.*, c.name client_name, ROUND(i.net*(1+i.vat/100),2) gross
+                    FROM invoices i JOIN clients c ON c.id=i.client_id ORDER BY issued_at DESC, i.id DESC
+                """))
+            if path == "/api/purchases":
+                return self.json_response(rows(db, "SELECT * FROM purchases ORDER BY issued_at DESC, id DESC"))
+            if path == "/api/messages":
+                return self.json_response(rows(db, "SELECT m.*, c.name client_name FROM messages m JOIN clients c ON c.id=m.client_id ORDER BY sent_at DESC"))
+            if path == "/api/reports":
+                sales = rows(db, """
+                    SELECT substr(issued_at,1,7) month, ROUND(SUM(net),2) net, ROUND(SUM(net*(1+vat/100)),2) gross
+                    FROM invoices GROUP BY month ORDER BY month
+                """)
+                profitability = rows(db, """
+                    SELECT o.number, o.title, c.name client_name, o.labor_net+o.parts_net revenue,
+                           ROUND(o.parts_net*.64 + o.labor_net*.42,2) cost,
+                           ROUND((o.labor_net+o.parts_net)-(o.parts_net*.64+o.labor_net*.42),2) margin
+                    FROM orders o JOIN clients c ON c.id=o.client_id ORDER BY margin DESC LIMIT 8
+                """)
+                return self.json_response({"sales": sales, "profitability": profitability})
+            if path == "/api/search":
+                q = query.get("q", [""])[0].strip()
+                if len(q) < 2:
+                    return self.json_response([])
+                like = f"%{q}%"
+                results = []
+                if user["role"] == ROLE_WORKER:
+                    active_filter = worker_order_filter("o")
+                    base_params = worker_order_params(user)
+                    for item in rows(db, f"""SELECT DISTINCT c.id,c.name title,c.phone subtitle FROM clients c JOIN orders o ON o.client_id=c.id
+                                              WHERE {active_filter} AND (c.name LIKE ? OR c.phone LIKE ?) LIMIT 5""", [*base_params, like, like]):
+                        results.append({**item, "type": "Klient", "route": "clients"})
+                    for item in rows(db, f"""SELECT DISTINCT v.id,v.registration title,v.make||' '||v.model subtitle FROM vehicles v JOIN orders o ON o.vehicle_id=v.id
+                                              WHERE {active_filter} AND (v.registration LIKE ? OR v.vin LIKE ?) LIMIT 5""", [*base_params, like, like]):
+                        results.append({**item, "type": "Pojazd", "route": "clients"})
+                    for item in rows(db, f"""SELECT o.id,o.number title,o.title subtitle FROM orders o
+                                              WHERE {active_filter} AND (o.number LIKE ? OR o.title LIKE ?) LIMIT 5""", [*base_params, like, like]):
+                        results.append({**item, "type": "Zlecenie", "route": f"orders/{item['id']}"})
+                    return self.json_response(results)
+                for item in rows(db, "SELECT id, name title, phone subtitle FROM clients WHERE name LIKE ? OR phone LIKE ? LIMIT 5", (like, like)):
+                    results.append({**item, "type": "Klient", "route": "clients"})
+                for item in rows(db, "SELECT id, registration title, make||' '||model subtitle FROM vehicles WHERE registration LIKE ? OR vin LIKE ? LIMIT 5", (like, like)):
+                    results.append({**item, "type": "Pojazd", "route": "clients"})
+                for item in rows(db, "SELECT id, number title, title subtitle FROM orders WHERE number LIKE ? OR title LIKE ? LIMIT 5", (like, like)):
+                    results.append({**item, "type": "Zlecenie", "route": f"orders/{item['id']}"})
+                return self.json_response(results)
+        return self.json_response({"error": "Nieznany endpoint"}, 404)
+
+    def api_post(self, path, data):
+        with connection() as db:
+            try:
+                if path == "/api/admin/users":
+                    username = str(data.get("username", "")).strip().lower()
+                    display_name = re.sub(r"\s+", " ", str(data.get("display_name", "")).strip())
+                    role = str(data.get("role", "advisor"))
+                    password = str(data.get("password", ""))
+                    employee_id = int(data["employee_id"]) if data.get("employee_id") else None
+                    if not re.fullmatch(r"[a-z0-9._-]{3,40}", username):
+                        raise ValueError("Login musi mieć 3–40 znaków: litery, cyfry, kropka, myślnik lub podkreślenie")
+                    if not display_name:
+                        raise ValueError("Imię i nazwisko jest wymagane")
+                    if role not in (ROLE_ADMIN, ROLE_ADVISOR, ROLE_WORKER):
+                        raise ValueError("Nieprawidłowy poziom dostępu")
+                    if not valid_credential(password, role):
+                        raise ValueError(credential_error(role))
+                    if employee_id and not db.execute("SELECT 1 FROM employees WHERE id=?", (employee_id,)).fetchone():
+                        raise ValueError("Nie znaleziono pracownika")
+                    if role == ROLE_WORKER and not employee_id:
+                        raise ValueError("Konto pracownika musi być powiązane z kartą pracownika")
+                    cur = db.execute("""INSERT INTO app_users(username,password_hash,display_name,role,employee_id)
+                                      VALUES(?,?,?,?,?)""", (username, password_hash(password), display_name, role, employee_id))
+                    return self.commit_response(db, {"id": cur.lastrowid, "message": "Użytkownik został utworzony"}, 201)
+                if path == "/api/admin/employees":
+                    name = re.sub(r"\s+", " ", str(data.get("name", "")).strip())
+                    job_role = re.sub(r"\s+", " ", str(data.get("role", "")).strip())
+                    color = str(data.get("color", "#2563eb")).strip()
+                    if not name or not job_role:
+                        raise ValueError("Imię i stanowisko są wymagane")
+                    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                        raise ValueError("Nieprawidłowy kolor")
+                    hourly_rate = float(data.get("hourly_rate") or 0)
+                    labor_commission = float(data.get("labor_commission") or 0)
+                    if hourly_rate < 0 or not 0 <= labor_commission <= 100:
+                        raise ValueError("Stawka i premia muszą być prawidłowymi wartościami dodatnimi")
+                    cur = db.execute("INSERT INTO employees(name,role,color,hourly_rate,labor_commission) VALUES(?,?,?,?,?)", (name, job_role, color.lower(), hourly_rate, labor_commission))
+                    return self.commit_response(db, {"id": cur.lastrowid, "message": "Pracownik został dodany"}, 201)
+                if path == "/api/clients":
+                    name = re.sub(r"\s+", " ", str(data["name"]).strip())
+                    if not name:
+                        raise ValueError("Nazwa klienta jest wymagana")
+                    nip = normalized_nip(data.get("nip"))
+                    company = re.sub(r"\s+", " ", str(data.get("company", "")).strip())
+                    clients = db.execute("SELECT id,name,company,nip FROM clients").fetchall()
+                    same_name = next((item for item in clients if normalized_person_name(item["name"]) == normalized_person_name(name)), None)
+                    if same_name:
+                        raise DataConflict(
+                            f"Klient „{same_name['name']}” już istnieje w bazie.",
+                            "DUPLICATE_CLIENT_NAME",
+                            {"client_id": same_name["id"], "client_name": same_name["name"]},
+                        )
+                    if nip:
+                        same_nip = next((item for item in clients if normalized_nip(item["nip"]) == nip), None)
+                        if same_nip:
+                            raise DataConflict(
+                                f"NIP {nip} jest już przypisany do klienta „{same_nip['name']}”.",
+                                "DUPLICATE_NIP",
+                                {"client_id": same_nip["id"], "client_name": same_nip["name"], "nip": nip},
+                            )
+                    if company:
+                        same_company = next((item for item in clients if item["company"] and normalized_company_name(item["company"]) == normalized_company_name(company)), None)
+                        if same_company:
+                            raise DataConflict(
+                                f"Firma „{same_company['company']}” już istnieje jako klient „{same_company['name']}”.",
+                                "DUPLICATE_COMPANY",
+                                {"client_id": same_company["id"], "client_name": same_company["name"]},
+                            )
+                    registration = str(data.get("registration", "")).upper().strip()
+                    vin = normalized_vin(data.get("vin"))
+                    if registration:
+                        existing_registration = db.execute("SELECT registration FROM vehicles WHERE registration=?", (registration,)).fetchone()
+                        if existing_registration:
+                            raise DataConflict(f"Pojazd o numerze {registration} już istnieje w bazie.", "DUPLICATE_REGISTRATION")
+                    if vin:
+                        vin_rows = db.execute("""SELECT v.id,v.vin,c.id client_id,c.name client_name,v.registration
+                                                FROM vehicles v JOIN clients c ON c.id=v.client_id WHERE TRIM(v.vin)<>''""").fetchall()
+                        existing_vin = next((item for item in vin_rows if normalized_vin(item["vin"]) == vin), None)
+                        if existing_vin:
+                            raise DataConflict(
+                                f"VIN {vin} jest już przypisany do pojazdu {existing_vin['registration']} klienta „{existing_vin['client_name']}”.",
+                                "VIN_OWNER_CONFLICT",
+                                dict(existing_vin),
+                            )
+                    cur = db.execute("INSERT INTO clients(name,phone,email,company,nip,preferred_payment) VALUES(?,?,?,?,?,?)", (
+                        name, data.get("phone", ""), data.get("email", ""), company, nip, data.get("preferred_payment", "Karta")
+                    ))
+                    client_id = cur.lastrowid
+                    vehicle_id = None
+                    if registration:
+                        vehicle = db.execute("INSERT INTO vehicles(client_id,registration,make,model,year,vin,mileage) VALUES(?,?,?,?,?,?,?)", (
+                            client_id, registration, data.get("make", "Inny"), data.get("model", ""), data.get("year") or None, vin, data.get("mileage") or 0
+                        ))
+                        vehicle_id = vehicle.lastrowid
+                    return self.commit_response(db, {"id": client_id, "vehicle_id": vehicle_id, "message": "Klient został dodany"}, 201)
+                if path == "/api/vehicles":
+                    client_id = int(data["client_id"])
+                    if not db.execute("SELECT 1 FROM clients WHERE id=?", (client_id,)).fetchone():
+                        raise ValueError("Nie znaleziono klienta")
+                    registration = str(data["registration"]).upper().strip()
+                    vin = normalized_vin(data.get("vin"))
+                    duplicate_registration = db.execute("""SELECT v.id,v.registration,c.id client_id,c.name client_name
+                                                           FROM vehicles v JOIN clients c ON c.id=v.client_id WHERE v.registration=?""", (registration,)).fetchone()
+                    if duplicate_registration:
+                        raise DataConflict(
+                            f"Numer rejestracyjny {registration} jest już przypisany do klienta „{duplicate_registration['client_name']}”.",
+                            "DUPLICATE_REGISTRATION",
+                            dict(duplicate_registration),
+                        )
+                    if vin:
+                        vin_rows = db.execute("""SELECT v.id,v.vin,v.registration,c.id client_id,c.name client_name
+                                                FROM vehicles v JOIN clients c ON c.id=v.client_id WHERE TRIM(v.vin)<>''""").fetchall()
+                        duplicate_vin = next((item for item in vin_rows if normalized_vin(item["vin"]) == vin), None)
+                        if duplicate_vin:
+                            owner_text = "tego klienta" if duplicate_vin["client_id"] == client_id else f"innego klienta „{duplicate_vin['client_name']}”"
+                            raise DataConflict(
+                                f"VIN {vin} już istnieje: pojazd {duplicate_vin['registration']} jest przypisany do {owner_text}.",
+                                "VIN_OWNER_CONFLICT",
+                                dict(duplicate_vin),
+                            )
+                    vehicle = db.execute("""INSERT INTO vehicles(client_id,registration,make,model,year,vin,engine_capacity,mileage,notes)
+                                            VALUES(?,?,?,?,?,?,?,?,?)""", (
+                        client_id, registration, data.get("make", "Inny"), data.get("model", ""), data.get("year") or None,
+                        vin, int(data.get("engine_capacity") or 0) or None, int(data.get("mileage") or 0), data.get("notes", "")
+                    ))
+                    return self.commit_response(db, {"id": vehicle.lastrowid, "message": "Pojazd został dodany"}, 201)
+                if path == "/api/orders":
+                    created_at = datetime.now().isoformat(timespec="seconds")
+                    local_day = created_at[:10]
+                    count = db.execute("SELECT COUNT(*) FROM orders WHERE substr(created_at,1,10)=?", (local_day,)).fetchone()[0] + 1
+                    number = f"ZL/{date.fromisoformat(local_day).strftime('%Y/%m%d')}/{count:02d}"
+                    vehicle = db.execute("SELECT mileage FROM vehicles WHERE id=? AND client_id=?", (data["vehicle_id"], data["client_id"])).fetchone()
+                    if not vehicle:
+                        raise ValueError("Wybrany pojazd nie należy do klienta")
+                    cur = db.execute("""INSERT INTO orders(number,client_id,vehicle_id,employee_id,title,description,status,priority,due_at,labor_net,parts_net,intake_mileage,customer_request,created_at)
+                                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                        number, data["client_id"], data["vehicle_id"], data.get("employee_id") or None, data["title"], data.get("description", ""),
+                        data.get("status", "Nowe"), data.get("priority", "Normalny"), data.get("due_at") or None, float(data.get("labor_net") or 0),
+                        float(data.get("parts_net") or 0), int(data.get("intake_mileage") or vehicle[0] or 0), data.get("description", ""), created_at
+                    ))
+                    return self.commit_response(db, {"id": cur.lastrowid, "number": number, "message": "Zlecenie utworzone"}, 201)
+                if path == "/api/appointments":
+                    cur = db.execute("""INSERT INTO appointments(client_id,vehicle_id,employee_id,title,starts_at,ends_at,status,notes)
+                                       VALUES(?,?,?,?,?,?,?,?)""", (
+                        data["client_id"], data["vehicle_id"], data.get("employee_id") or None, data["title"], data["starts_at"], data["ends_at"], "Potwierdzona", data.get("notes", "")
+                    ))
+                    return self.commit_response(db, {"id": cur.lastrowid, "message": "Wizyta została zaplanowana"}, 201)
+                if path == "/api/messages":
+                    cur = db.execute("INSERT INTO messages(client_id,phone,body,kind,status,sent_at) VALUES(?,?,?,?,?,?)", (
+                        data["client_id"], data["phone"], data["body"], data.get("kind", "Serwis"), "Dostarczono", datetime.now().isoformat(timespec="seconds")
+                    ))
+                    return self.commit_response(db, {"id": cur.lastrowid, "message": "Wiadomość wysłana"}, 201)
+                if path == "/api/inventory":
+                    sku = str(data.get("sku", "")).strip().upper()
+                    name = re.sub(r"\s+", " ", str(data.get("name", "")).strip())
+                    category = re.sub(r"\s+", " ", str(data.get("category", "")).strip())
+                    if not sku or not name or not category:
+                        raise ValueError("Kod, nazwa i kategoria są wymagane")
+                    values = {
+                        key: float(data.get(key) or 0)
+                        for key in ("quantity", "reserved", "min_quantity", "purchase_price", "sale_price")
+                    }
+                    if any(value < 0 for value in values.values()):
+                        raise ValueError("Wartości magazynowe nie mogą być ujemne")
+                    cur = db.execute("""INSERT INTO inventory(
+                        sku,name,category,warehouse,location,quantity,reserved,min_quantity,purchase_price,sale_price,barcode
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (
+                        sku, name, category, str(data.get("warehouse", "Główny")).strip() or "Główny",
+                        str(data.get("location", "")).strip(), values["quantity"], values["reserved"],
+                        values["min_quantity"], values["purchase_price"], values["sale_price"],
+                        str(data.get("barcode", "")).strip(),
+                    ))
+                    return self.commit_response(db, {"id": cur.lastrowid, "message": "Pozycja magazynowa została dodana"}, 201)
+            except DataConflict as exc:
+                db.rollback()
+                return self.json_response({"error": str(exc), "code": exc.code, "details": exc.details}, HTTPStatus.CONFLICT)
+            except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
+                db.rollback()
+                return self.json_response({"error": f"Nie udało się zapisać: {exc}"}, 400)
+        return self.json_response({"error": "Nieznany endpoint"}, 404)
+
+    def api_patch(self, path, data):
+        with connection() as db:
+            try:
+                user = self.current_user()
+                if path.startswith("/api/admin/users/"):
+                    user_id = int(path.rsplit("/", 1)[1])
+                    current = db.execute("SELECT * FROM app_users WHERE id=?", (user_id,)).fetchone()
+                    if not current:
+                        raise ValueError("Nie znaleziono użytkownika")
+                    updates = {}
+                    if "display_name" in data:
+                        updates["display_name"] = re.sub(r"\s+", " ", str(data["display_name"]).strip())
+                        if not updates["display_name"]:
+                            raise ValueError("Imię i nazwisko jest wymagane")
+                    if "role" in data:
+                        if data["role"] not in (ROLE_ADMIN, ROLE_ADVISOR, ROLE_WORKER):
+                            raise ValueError("Nieprawidłowy poziom dostępu")
+                        updates["role"] = data["role"]
+                    if "active" in data:
+                        updates["active"] = 1 if data["active"] in (True, 1, "1", "true", "on") else 0
+                    if "employee_id" in data:
+                        employee_id = int(data["employee_id"]) if data["employee_id"] else None
+                        if employee_id and not db.execute("SELECT 1 FROM employees WHERE id=?", (employee_id,)).fetchone():
+                            raise ValueError("Nie znaleziono pracownika")
+                        updates["employee_id"] = employee_id
+                    new_role = updates.get("role", current["role"])
+                    new_active = updates.get("active", current["active"])
+                    final_employee_id = updates.get("employee_id", current["employee_id"])
+                    if new_role == ROLE_WORKER and not final_employee_id:
+                        raise ValueError("Konto pracownika musi być powiązane z kartą pracownika")
+                    if "role" in updates and updates["role"] != current["role"] and not data.get("password"):
+                        raise ValueError("Przy zmianie poziomu dostępu ustaw nowe hasło lub PIN")
+                    if current["role"] == ROLE_ADMIN and (new_role != ROLE_ADMIN or not new_active):
+                        active_admins = db.execute("SELECT COUNT(*) FROM app_users WHERE role=? AND active=1", (ROLE_ADMIN,)).fetchone()[0]
+                        if active_admins <= 1:
+                            raise ValueError("Nie można wyłączyć ani zmienić roli ostatniego administratora")
+                    if data.get("password"):
+                        password = str(data["password"])
+                        if not valid_credential(password, new_role):
+                            raise ValueError(credential_error(new_role))
+                        updates["password_hash"] = password_hash(password)
+                        updates["password_changed_at"] = datetime.now().isoformat(timespec="seconds")
+                    if not updates:
+                        raise ValueError("Brak danych do aktualizacji")
+                    db.execute(f"UPDATE app_users SET {', '.join(f'{key}=?' for key in updates)} WHERE id=?", [*updates.values(), user_id])
+                    if "password_hash" in updates or not new_active:
+                        db.execute("DELETE FROM app_sessions WHERE user_id=?", (user_id,))
+                    return self.commit_response(db, {"message": "Użytkownik został zaktualizowany"})
+                if path.startswith("/api/admin/employees/"):
+                    employee_id = int(path.rsplit("/", 1)[1])
+                    if not db.execute("SELECT 1 FROM employees WHERE id=?", (employee_id,)).fetchone():
+                        raise ValueError("Nie znaleziono pracownika")
+                    updates = {}
+                    for key in ("name", "role"):
+                        if key in data:
+                            value = re.sub(r"\s+", " ", str(data[key]).strip())
+                            if not value:
+                                raise ValueError("Imię i stanowisko są wymagane")
+                            updates[key] = value
+                    if "color" in data:
+                        color = str(data["color"]).strip()
+                        if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                            raise ValueError("Nieprawidłowy kolor")
+                        updates["color"] = color.lower()
+                    for key in ("hourly_rate", "labor_commission"):
+                        if key in data:
+                            value = float(data[key] or 0)
+                            if value < 0 or (key == "labor_commission" and value > 100):
+                                raise ValueError("Stawka i premia muszą być prawidłowymi wartościami dodatnimi")
+                            updates[key] = value
+                    if not updates:
+                        raise ValueError("Brak danych do aktualizacji")
+                    db.execute(f"UPDATE employees SET {', '.join(f'{key}=?' for key in updates)} WHERE id=?", [*updates.values(), employee_id])
+                    return self.commit_response(db, {"message": "Pracownik został zaktualizowany"})
+                if path.startswith("/api/orders/"):
+                    order_id = int(path.rsplit("/", 1)[1])
+                    order_sql = "SELECT status,closed_at,employee_id FROM orders o WHERE id=?"
+                    order_params = [order_id]
+                    if user["role"] == ROLE_WORKER:
+                        order_sql += f" AND {worker_order_filter('o')}"
+                        order_params.extend(worker_order_params(user))
+                    current_status = db.execute(order_sql, order_params).fetchone()
+                    if not current_status:
+                        raise ValueError("Nie znaleziono zlecenia")
+                    allowed = {"status"} if user["role"] == ROLE_WORKER else {
+                            "client_id", "vehicle_id", "employee_id", "title", "description", "status", "priority", "due_at",
+                            "intake_mileage", "fuel_level", "keys_count", "documents", "vehicle_condition", "customer_request",
+                            "consent_work", "consent_test_drive", "consent_price_change", "consent_pickup", "released_at", "release_notes",
+                        }
+                    if user["role"] == ROLE_WORKER and data.get("status") not in (*ACTIVE_WORKER_STATUSES, "Gotowe do odbioru"):
+                        raise ValueError("Pracownik może ustawić tylko aktywny status lub oznaczyć pojazd jako gotowy")
+                    fields = []
+                    for key, value in data.items():
+                        if key not in allowed:
+                            continue
+                        if key in {"client_id", "vehicle_id", "intake_mileage", "keys_count"}:
+                            value = int(value or 0)
+                        if key == "employee_id":
+                            value = int(value) if value else None
+                        if key in {"consent_work", "consent_test_drive", "consent_price_change", "consent_pickup"}:
+                            value = 1 if value in (True, 1, "1", "true", "on") else 0
+                        fields.append((key, value))
+                    if "client_id" in data or "vehicle_id" in data:
+                        current = db.execute("SELECT client_id,vehicle_id FROM orders WHERE id=?", (order_id,)).fetchone()
+                        client_id = int(data.get("client_id") or current[0])
+                        vehicle_id = int(data.get("vehicle_id") or current[1])
+                        if not db.execute("SELECT 1 FROM vehicles WHERE id=? AND client_id=?", (vehicle_id, client_id)).fetchone():
+                            raise ValueError("Wybrany pojazd nie należy do klienta")
+                    if fields:
+                        db.execute(f"UPDATE orders SET {', '.join(f'{key}=?' for key, _ in fields)} WHERE id=?", [value for _, value in fields] + [order_id])
+                    if "status" in data:
+                        closed_statuses = {"Zakończone", "Anulowane"}
+                        if data["status"] in closed_statuses and (current_status["status"] not in closed_statuses or not current_status["closed_at"]):
+                            db.execute("UPDATE orders SET closed_at=? WHERE id=?", (datetime.now().isoformat(timespec="seconds"), order_id))
+                        elif data["status"] not in closed_statuses and current_status["status"] in closed_statuses:
+                            db.execute("UPDATE orders SET closed_at=NULL WHERE id=?", (order_id,))
+                    if "items" in data and user["role"] != ROLE_WORKER:
+                        if not isinstance(data["items"], list):
+                            raise ValueError("Pozycje zlecenia mają nieprawidłowy format")
+                        db.execute("DELETE FROM order_items WHERE order_id=?", (order_id,))
+                        prepared = []
+                        for position, item in enumerate(data["items"]):
+                            if not str(item.get("name", "")).strip():
+                                continue
+                            kind = item.get("kind", "service")
+                            if kind not in ("service", "part"):
+                                raise ValueError("Nieprawidłowy typ pozycji")
+                            sku = str(item.get("sku", "")).strip()
+                            purchase_price = 0
+                            if kind == "part" and sku:
+                                stock_item = db.execute("SELECT purchase_price FROM inventory WHERE sku=? COLLATE NOCASE", (sku,)).fetchone()
+                                purchase_price = float(stock_item[0]) if stock_item else float(item.get("purchase_price") or 0)
+                            prepared.append((order_id, kind, str(item["name"]).strip(), sku, float(item.get("quantity") or 1), float(item.get("unit_price") or 0), purchase_price, str(item.get("notes", "")).strip(), position))
+                        db.executemany("INSERT INTO order_items(order_id,kind,name,sku,quantity,unit_price,purchase_price,notes,position) VALUES(?,?,?,?,?,?,?,?,?)", prepared)
+                        totals = db.execute("""SELECT
+                            COALESCE(SUM(CASE WHEN kind='service' THEN quantity*unit_price ELSE 0 END),0),
+                            COALESCE(SUM(CASE WHEN kind='part' THEN quantity*unit_price ELSE 0 END),0)
+                            FROM order_items WHERE order_id=?""", (order_id,)).fetchone()
+                        db.execute("UPDATE orders SET labor_net=?,parts_net=? WHERE id=?", (totals[0], totals[1], order_id))
+                    if not fields and ("items" not in data or user["role"] == ROLE_WORKER):
+                        raise ValueError("Brak danych do aktualizacji")
+                    if data.get("intake_mileage"):
+                        db.execute("UPDATE vehicles SET mileage=MAX(mileage,?) WHERE id=(SELECT vehicle_id FROM orders WHERE id=?)", (int(data["intake_mileage"]), order_id))
+                    purge_expired_order_photos(db)
+                    return self.commit_response(db, {"message": "Zlecenie zaktualizowane"})
+                if path.startswith("/api/inventory/"):
+                    item_id = int(path.rsplit("/", 1)[1])
+                    delta = float(data.get("delta", 0))
+                    db.execute("UPDATE inventory SET quantity=MAX(0, quantity+?) WHERE id=?", (delta, item_id))
+                    return self.commit_response(db, {"message": "Stan magazynowy zaktualizowany"})
+            except (ValueError, sqlite3.Error) as exc:
+                return self.json_response({"error": str(exc)}, 400)
+        return self.json_response({"error": "Nieznany endpoint"}, 404)
+
+
+if __name__ == "__main__":
+    init_db()
+    port = int(os.environ.get("PORT", "8080"))
+    host = os.environ.get("HOST", "127.0.0.1")
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"Auto Centrum Nova działa na http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nZatrzymano serwer")
