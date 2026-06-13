@@ -66,6 +66,8 @@ services:
       - ${BACKUP_HOST_PATH:-./backups}:/backups
     networks:
       - nova_internal
+    healthcheck:
+      disable: true
 
 volumes:
   nova_data:
