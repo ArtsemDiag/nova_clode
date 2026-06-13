@@ -18,6 +18,7 @@ from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +40,97 @@ ROLE_ADMIN = "admin"
 ROLE_ADVISOR = "advisor"
 ROLE_WORKER = "worker"
 ACTIVE_WORKER_STATUSES = ("Nowe", "Diagnostyka", "W realizacji", "Oczekuje na części")
+APP_TIMEZONE = os.environ.get("APP_TIMEZONE", "Europe/Warsaw")
+HERMES_INTEGRATION_TOKEN = os.environ.get("HERMES_INTEGRATION_TOKEN", "").strip()
+NOTIFICATION_DEFAULTS = {
+    "enabled": 0,
+    "telegram_target": "telegram",
+    "due_soon_hours": 4,
+    "diagnostic_stale_hours": 4,
+    "parts_stale_hours": 24,
+    "general_stale_hours": 8,
+    "ready_pickup_hours": 4,
+    "cooldown_hours": 12,
+    "quiet_start": "19:00",
+    "quiet_end": "07:00",
+}
+
+
+def local_now():
+    try:
+        return datetime.now(ZoneInfo(APP_TIMEZONE)).replace(tzinfo=None)
+    except Exception:
+        return datetime.now()
+
+
+def parse_local_datetime(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def quiet_hours_active(settings, now):
+    try:
+        start = datetime.strptime(settings["quiet_start"], "%H:%M").time()
+        end = datetime.strptime(settings["quiet_end"], "%H:%M").time()
+    except (KeyError, TypeError, ValueError):
+        return False
+    current = now.time()
+    if start == end:
+        return False
+    return current >= start or current < end if start > end else start <= current < end
+
+
+def notification_rule(order, settings, now):
+    due_at = parse_local_datetime(order.get("due_at"))
+    updated_at = parse_local_datetime(order.get("updated_at") or order.get("created_at")) or now
+    age_hours = max(0, (now - updated_at).total_seconds() / 3600)
+    status = order.get("status", "")
+    if due_at and due_at < now:
+        return "overdue", f"termin minął {due_at:%d.%m %H:%M}", order.get("due_at", "")
+    if due_at and due_at <= now + timedelta(hours=float(settings["due_soon_hours"])):
+        return "due_soon", f"termin zbliża się: {due_at:%d.%m %H:%M}", order.get("due_at", "")
+    stale_rules = {
+        "Diagnostyka": ("diagnostic_stale", "brak zmian podczas diagnostyki", "diagnostic_stale_hours"),
+        "Oczekuje na części": ("parts_stale", "pojazd długo oczekuje na części", "parts_stale_hours"),
+        "Gotowe do odbioru": ("ready_pickup", "należy skontaktować się z klientem w sprawie odbioru", "ready_pickup_hours"),
+        "Nowe": ("general_stale", "nowe zlecenie pozostaje bez zmian", "general_stale_hours"),
+        "W realizacji": ("general_stale", "zlecenie długo pozostaje bez zmian", "general_stale_hours"),
+    }
+    rule = stale_rules.get(status)
+    if rule and age_hours >= float(settings[rule[2]]):
+        return rule[0], f"{rule[1]} ({age_hours:.0f} h)", order.get("updated_at") or order.get("created_at", "")
+    return None
+
+
+def notification_candidates(order_rows, settings, deliveries, now=None):
+    now = now or local_now()
+    if not settings.get("enabled") or quiet_hours_active(settings, now):
+        return []
+    cooldown = timedelta(hours=float(settings["cooldown_hours"]))
+    recent = {(item["order_id"], item["rule_key"]): parse_local_datetime(item["sent_at"]) for item in deliveries}
+    result = []
+    for order in order_rows:
+        matched = notification_rule(order, settings, now)
+        if not matched:
+            continue
+        rule_key, reason, fingerprint = matched
+        last_sent = recent.get((order["id"], rule_key))
+        if last_sent and now - last_sent < cooldown:
+            continue
+        key_source = f'{order["id"]}:{rule_key}:{fingerprint}'
+        result.append({
+            "key": hashlib.sha256(key_source.encode("utf-8")).hexdigest(),
+            "order_id": order["id"], "rule_key": rule_key, "fingerprint": fingerprint,
+            "number": order["number"], "title": order["title"], "status": order["status"],
+            "registration": order["registration"], "client_name": order["client_name"],
+            "client_phone": order.get("client_phone", ""), "employee_name": order.get("employee_name") or "Nieprzypisany",
+            "reason": reason, "due_at": order.get("due_at"), "updated_at": order.get("updated_at"),
+        })
+    return result
 
 
 def password_hash(password, salt=None):
@@ -151,6 +243,11 @@ def connection():
 
 def rows(db, sql, params=()):
     return [dict(row) for row in db.execute(sql, params).fetchall()]
+
+
+def notification_settings(db):
+    stored = dict(db.execute("SELECT * FROM notification_settings WHERE id=1").fetchone() or {})
+    return {**NOTIFICATION_DEFAULTS, **stored, "enabled": bool(stored.get("enabled", 0))}
 
 
 def ensure_apple_ocr_binary():
@@ -456,7 +553,8 @@ def init_db():
                 consent_pickup INTEGER DEFAULT 1,
                 released_at TEXT,
                 release_notes TEXT DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS order_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -570,6 +668,32 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'Wysłano',
                 sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS notification_settings (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                telegram_target TEXT NOT NULL DEFAULT 'telegram',
+                due_soon_hours REAL NOT NULL DEFAULT 4,
+                diagnostic_stale_hours REAL NOT NULL DEFAULT 4,
+                parts_stale_hours REAL NOT NULL DEFAULT 24,
+                general_stale_hours REAL NOT NULL DEFAULT 8,
+                ready_pickup_hours REAL NOT NULL DEFAULT 4,
+                cooldown_hours REAL NOT NULL DEFAULT 12,
+                quiet_start TEXT NOT NULL DEFAULT '19:00',
+                quiet_end TEXT NOT NULL DEFAULT '07:00',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS notification_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                notification_key TEXT NOT NULL UNIQUE,
+                order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                rule_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                target TEXT NOT NULL,
+                sent_at TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS notification_deliveries_order_rule
+                ON notification_deliveries(order_id,rule_key,sent_at);
             """
         )
         user_table_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='app_users'").fetchone()[0]
@@ -619,12 +743,18 @@ def init_db():
             "released_at": "TEXT",
             "release_notes": "TEXT DEFAULT ''",
             "closed_at": "TEXT",
+            "updated_at": "TEXT",
         }
         for column, definition in migrations.items():
             if column not in existing_columns:
                 db.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
         db.execute("""UPDATE orders SET closed_at=COALESCE(closed_at,created_at)
                       WHERE status IN ('Zakończone','Anulowane') AND closed_at IS NULL""")
+        db.execute("UPDATE orders SET updated_at=COALESCE(updated_at,created_at,CURRENT_TIMESTAMP)")
+        db.execute("""INSERT OR IGNORE INTO notification_settings(
+            id,enabled,telegram_target,due_soon_hours,diagnostic_stale_hours,parts_stale_hours,
+            general_stale_hours,ready_pickup_hours,cooldown_hours,quiet_start,quiet_end
+        ) VALUES(1,0,'telegram',4,4,24,8,4,12,'19:00','07:00')""")
         vehicle_columns = {row[1] for row in db.execute("PRAGMA table_info(vehicles)")}
         if "engine_capacity" not in vehicle_columns:
             db.execute("ALTER TABLE vehicles ADD COLUMN engine_capacity INTEGER")
@@ -950,6 +1080,53 @@ class Handler(SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(length) or b"{}")
 
+    def require_hermes_token(self):
+        supplied = self.headers.get("Authorization", "")
+        expected = f"Bearer {HERMES_INTEGRATION_TOKEN}" if HERMES_INTEGRATION_TOKEN else ""
+        if not expected or not hmac.compare_digest(supplied, expected):
+            self.json_response({"error": "Nieprawidłowy token integracji", "code": "INTEGRATION_AUTH_FAILED"}, HTTPStatus.UNAUTHORIZED)
+            return False
+        return True
+
+    def hermes_notifications(self):
+        with connection() as db:
+            settings = notification_settings(db)
+            active_statuses = (*ACTIVE_WORKER_STATUSES, "Gotowe do odbioru")
+            placeholders = ",".join("?" for _ in active_statuses)
+            orders = joined_orders(db, f"WHERE o.status IN ({placeholders})", active_statuses)
+            deliveries = rows(db, """SELECT order_id,rule_key,MAX(sent_at) sent_at
+                                      FROM notification_deliveries GROUP BY order_id,rule_key""")
+            candidates = notification_candidates(orders, settings, deliveries)
+            return self.json_response({
+                "enabled": settings["enabled"], "target": settings["telegram_target"],
+                "timezone": APP_TIMEZONE, "notifications": candidates,
+            })
+
+    def acknowledge_hermes_notifications(self, data):
+        delivered = data.get("delivered")
+        if not isinstance(delivered, list) or len(delivered) > 100:
+            return self.json_response({"error": "Nieprawidłowa lista potwierdzeń"}, HTTPStatus.BAD_REQUEST)
+        target = str(data.get("target", ""))[:120]
+        sent_at = local_now().isoformat(timespec="seconds")
+        with connection() as db:
+            for item in delivered:
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("key", ""))
+                rule_key = str(item.get("rule_key", ""))[:40]
+                fingerprint = str(item.get("fingerprint", ""))[:100]
+                try:
+                    order_id = int(item.get("order_id"))
+                except (TypeError, ValueError):
+                    continue
+                if not re.fullmatch(r"[0-9a-f]{64}", key) or not re.fullmatch(r"[a-z_]{3,40}", rule_key):
+                    continue
+                db.execute("""INSERT OR IGNORE INTO notification_deliveries(
+                    notification_key,order_id,rule_key,fingerprint,target,sent_at
+                ) VALUES(?,?,?,?,?,?)""", (key, order_id, rule_key, fingerprint, target, sent_at))
+            db.commit()
+        return self.json_response({"message": "Potwierdzenia zapisane", "sent_at": sent_at})
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/api/health":
@@ -964,6 +1141,10 @@ class Handler(SimpleHTTPRequestHandler):
             if not user:
                 return self.json_response({"error": "Wymagane jest zalogowanie", "code": "AUTH_REQUIRED"}, HTTPStatus.UNAUTHORIZED)
             return self.json_response({"user": {key: user[key] for key in ("id", "username", "display_name", "role", "employee_id")}, "csrf_token": user["csrf_token"]})
+        if parsed.path == "/api/integrations/hermes/notifications":
+            if not self.require_hermes_token():
+                return
+            return self.hermes_notifications()
         if parsed.path.startswith("/api/order-photos/"):
             if not self.require_access(parsed.path, "GET"):
                 return
@@ -981,6 +1162,10 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path.startswith("/api/"):
             if parsed.path == "/api/auth/login":
                 return self.login(self.body())
+            if parsed.path == "/api/integrations/hermes/notifications/ack":
+                if not self.require_hermes_token():
+                    return
+                return self.acknowledge_hermes_notifications(self.body())
             if not self.require_access(parsed.path, "POST"):
                 return
             if parsed.path == "/api/auth/logout":
@@ -1263,6 +1448,12 @@ class Handler(SimpleHTTPRequestHandler):
                     FROM app_users u LEFT JOIN employees e ON e.id=u.employee_id
                     ORDER BY u.display_name,u.username
                 """))
+            if path == "/api/admin/notification-settings":
+                settings = notification_settings(db)
+                settings["recent_deliveries"] = rows(db, """SELECT nd.sent_at,nd.rule_key,nd.target,o.number,o.title
+                    FROM notification_deliveries nd JOIN orders o ON o.id=nd.order_id
+                    ORDER BY nd.sent_at DESC,nd.id DESC LIMIT 10""")
+                return self.json_response(settings)
             if path == "/api/admin/employees":
                 return self.json_response(rows(db, """
                     SELECT e.*,COUNT(DISTINCT u.id) user_count,COUNT(DISTINCT o.id) order_count
@@ -1598,18 +1789,18 @@ class Handler(SimpleHTTPRequestHandler):
                     ))
                     return self.commit_response(db, {"id": vehicle.lastrowid, "message": "Pojazd został dodany"}, 201)
                 if path == "/api/orders":
-                    created_at = datetime.now().isoformat(timespec="seconds")
+                    created_at = local_now().isoformat(timespec="seconds")
                     local_day = created_at[:10]
                     count = db.execute("SELECT COUNT(*) FROM orders WHERE substr(created_at,1,10)=?", (local_day,)).fetchone()[0] + 1
                     number = f"ZL/{date.fromisoformat(local_day).strftime('%Y/%m%d')}/{count:02d}"
                     vehicle = db.execute("SELECT mileage FROM vehicles WHERE id=? AND client_id=?", (data["vehicle_id"], data["client_id"])).fetchone()
                     if not vehicle:
                         raise ValueError("Wybrany pojazd nie należy do klienta")
-                    cur = db.execute("""INSERT INTO orders(number,client_id,vehicle_id,employee_id,title,description,status,priority,due_at,labor_net,parts_net,intake_mileage,customer_request,created_at)
-                                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                    cur = db.execute("""INSERT INTO orders(number,client_id,vehicle_id,employee_id,title,description,status,priority,due_at,labor_net,parts_net,intake_mileage,customer_request,created_at,updated_at)
+                                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                         number, data["client_id"], data["vehicle_id"], data.get("employee_id") or None, data["title"], data.get("description", ""),
                         data.get("status", "Nowe"), data.get("priority", "Normalny"), data.get("due_at") or None, float(data.get("labor_net") or 0),
-                        float(data.get("parts_net") or 0), int(data.get("intake_mileage") or vehicle[0] or 0), data.get("description", ""), created_at
+                        float(data.get("parts_net") or 0), int(data.get("intake_mileage") or vehicle[0] or 0), data.get("description", ""), created_at, created_at
                     ))
                     return self.commit_response(db, {"id": cur.lastrowid, "number": number, "message": "Zlecenie utworzone"}, 201)
                 if path == "/api/appointments":
@@ -1734,6 +1925,34 @@ class Handler(SimpleHTTPRequestHandler):
         with connection() as db:
             try:
                 user = self.current_user()
+                if path == "/api/admin/notification-settings":
+                    enabled = 1 if data.get("enabled") in (True, 1, "1", "true", "on") else 0
+                    target = str(data.get("telegram_target", "telegram")).strip()
+                    if not re.fullmatch(r"telegram(?::[-0-9]+(?::[0-9]+)?)?", target):
+                        raise ValueError("Cel Telegram musi mieć format telegram albo telegram:-1001234567890")
+                    values = {}
+                    limits = {
+                        "due_soon_hours": (0.25, 168), "diagnostic_stale_hours": (0.25, 720),
+                        "parts_stale_hours": (0.25, 2160), "general_stale_hours": (0.25, 720),
+                        "ready_pickup_hours": (0.25, 720), "cooldown_hours": (0.25, 720),
+                    }
+                    for key, (minimum, maximum) in limits.items():
+                        value = float(data.get(key, NOTIFICATION_DEFAULTS[key]))
+                        if not minimum <= value <= maximum:
+                            raise ValueError(f"Nieprawidłowa wartość pola {key}")
+                        values[key] = value
+                    quiet_start = str(data.get("quiet_start", "19:00"))
+                    quiet_end = str(data.get("quiet_end", "07:00"))
+                    for value in (quiet_start, quiet_end):
+                        datetime.strptime(value, "%H:%M")
+                    db.execute("""UPDATE notification_settings SET enabled=?,telegram_target=?,due_soon_hours=?,
+                        diagnostic_stale_hours=?,parts_stale_hours=?,general_stale_hours=?,ready_pickup_hours=?,
+                        cooldown_hours=?,quiet_start=?,quiet_end=?,updated_at=? WHERE id=1""", (
+                        enabled,target,values["due_soon_hours"],values["diagnostic_stale_hours"],
+                        values["parts_stale_hours"],values["general_stale_hours"],values["ready_pickup_hours"],
+                        values["cooldown_hours"],quiet_start,quiet_end,local_now().isoformat(timespec="seconds"),
+                    ))
+                    return self.commit_response(db, {"message": "Ustawienia powiadomień Hermes zapisane"})
                 if path.startswith("/api/admin/users/"):
                     user_id = int(path.rsplit("/", 1)[1])
                     current = db.execute("SELECT * FROM app_users WHERE id=?", (user_id,)).fetchone()
@@ -1898,6 +2117,7 @@ class Handler(SimpleHTTPRequestHandler):
                         raise ValueError("Brak danych do aktualizacji")
                     if data.get("intake_mileage"):
                         db.execute("UPDATE vehicles SET mileage=MAX(mileage,?) WHERE id=(SELECT vehicle_id FROM orders WHERE id=?)", (int(data["intake_mileage"]), order_id))
+                    db.execute("UPDATE orders SET updated_at=? WHERE id=?", (local_now().isoformat(timespec="seconds"), order_id))
                     purge_expired_order_photos(db)
                     return self.commit_response(db, {"message": "Zlecenie zaktualizowane"})
                 if path.startswith("/api/inventory/"):

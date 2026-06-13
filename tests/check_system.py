@@ -6,12 +6,12 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta
 from http.cookiejar import CookieJar
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend.server import DB_PATH, parse_registration_document
+from backend.server import DB_PATH, NOTIFICATION_DEFAULTS, notification_candidates, parse_registration_document
 
 
 BASE = os.environ.get("API_BASE", "http://127.0.0.1:8080/api")
@@ -70,6 +70,19 @@ def parser_checks():
     check(parsed["registration"] == "PCH PM85" and parsed["vin"] == "WVGZZZ1TZEW010883", "parser odczytuje rejestrację i VIN")
     check(parsed["make"] == "VOLKSWAGEN" and parsed["model"] == "TOURAN" and parsed["engine_capacity"] == "1968", "parser odczytuje dane pojazdu")
     check(parsed["year"] == "2013", "parser wybiera najwcześniejszy rok z pola B")
+    now = datetime(2026, 6, 13, 12, 0)
+    settings = {**NOTIFICATION_DEFAULTS, "enabled": 1, "quiet_start": "22:00", "quiet_end": "06:00"}
+    order = {
+        "id": 9001, "number": "ZL/TEST/01", "title": "Diagnostyka", "status": "Diagnostyka",
+        "registration": "TEST 1", "client_name": "Klient", "client_phone": "+48123456789",
+        "employee_name": "Diagnosta", "created_at": (now - timedelta(hours=6)).isoformat(),
+        "updated_at": (now - timedelta(hours=6)).isoformat(), "due_at": None,
+    }
+    candidates = notification_candidates([order], settings, [], now)
+    check(len(candidates) == 1 and candidates[0]["rule_key"] == "diagnostic_stale", "monitor wykrywa diagnostykę bez zmian")
+    deliveries = [{"order_id": order["id"], "rule_key": "diagnostic_stale", "sent_at": (now - timedelta(hours=1)).isoformat()}]
+    check(not notification_candidates([order], settings, deliveries, now), "monitor nie powtarza powiadomienia przed końcem cooldown")
+    check(not notification_candidates([order], settings, [], now.replace(hour=23)), "monitor respektuje ciszę nocną")
 
 
 def cleanup(marker):
@@ -117,6 +130,10 @@ def main():
 
         status, bootstrap = admin.request("/bootstrap")
         check(status == 200 and all(key in bootstrap for key in ("clients", "vehicles", "employees")), "chronione API odpowiada administratorowi")
+        status, notification_settings = admin.request("/admin/notification-settings")
+        check(status == 200 and "telegram_target" in notification_settings and "cooldown_hours" in notification_settings, "administrator widzi ustawienia powiadomień Hermes")
+        status, integration_denied = anonymous.request("/integrations/hermes/notifications")
+        check(status == 401 and integration_denied.get("code") == "INTEGRATION_AUTH_FAILED", "endpoint Hermes wymaga osobnego tokenu integracji")
         status, employee = admin.request("/admin/employees", "POST", {
             "name": marker, "role": "Mechanik testowy", "color": "#2563eb", "hourly_rate": 50, "labor_commission": 10,
         })

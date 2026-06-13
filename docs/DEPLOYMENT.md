@@ -133,3 +133,11 @@ Wynik kontroli bazy powinien brzmieć `ok`.
 - wykonuj snapshot VPS niezależnie od kopii aplikacji,
 - regularnie sprawdzaj logi, miejsce na dysku oraz `/api/health`,
 - nie zapisuj pliku `.env`, bazy ani kopii zapasowych w Git.
+
+## 10. Powiadomienia Hermes
+
+Nova udostępnia Hermesowi wąski, tylko operacyjny endpoint zabezpieczony osobnym tokenem. Monitor działa co 5 minut i wysyła wiadomości przez istniejącą konfigurację `hermes send`; token bota Telegram nie jest kopiowany do aplikacji.
+
+Ustaw `HERMES_INTEGRATION_TOKEN` w `/opt/nova/.env`, a ten sam token w `/home/hermes/.hermes/nova-monitor.env` jako `NOVA_INTEGRATION_TOKEN`. Następnie zainstaluj pliki `ops/hermes-order-monitor.service` i `ops/hermes-order-monitor.timer` w katalogu użytkownika Hermes `~/.config/systemd/user/`.
+
+Progi, ciszę nocną, okres bez powtórzeń oraz cel Telegram konfiguruje administrator w panelu Administracja. Cel prywatny ma wartość `telegram`, a grupa format `telegram:-1001234567890`.

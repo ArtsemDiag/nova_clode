@@ -13,6 +13,8 @@ services:
       TRUST_PROXY: "1"
       OCR_ENGINE: tesseract
       OCR_LANG: pol+eng
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Warsaw}
+      HERMES_INTEGRATION_TOKEN: ${HERMES_INTEGRATION_TOKEN:-}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
       APP_VERSION: ${APP_VERSION:-server-v2}
     volumes:

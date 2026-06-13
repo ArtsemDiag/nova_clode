@@ -23,6 +23,7 @@ Gotowa konfiguracja produkcyjna znajduje się w `compose.yaml` i obejmuje:
 - automatyczne kopie bazy i zdjęć,
 - endpoint monitoringu `GET /api/health`,
 - automatyczny restart usług po restarcie serwera.
+- konfigurowalne powiadomienia Hermes do Telegrama o zbliżających się terminach i zleceniach bez zmian.
 
 Pełna instrukcja wdrożenia, migracji danych i odtwarzania kopii: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 

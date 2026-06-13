@@ -375,6 +375,13 @@ tbody tr:hover { background: #fcfcfd; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(7px); } }
 
 .admin-grid { display: grid; gap: 18px; }
+.notification-settings .form-actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.notification-settings .form-actions > span { color: var(--muted); font-size: 9px; }
+.notification-toggle { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: #fafafa; cursor: pointer; }
+.notification-toggle input { margin-top: 3px; accent-color: var(--accent); }
+.notification-toggle span { display: grid; gap: 4px; }
+.notification-toggle strong { font-size: 11px; }
+.notification-toggle small { color: var(--muted); font-size: 9px; line-height: 1.45; }
 .role-badge { display: inline-flex; align-items: center; min-height: 25px; padding: 0 9px; border-radius: 999px; color: var(--blue); background: var(--blue-soft); font-size: 10px; font-weight: 750; }
 .role-badge.admin { color: var(--violet); background: #f0edff; }
 .role-badge.worker { color: var(--green); background: var(--green-soft); }

@@ -316,14 +316,36 @@ async function renderAdmin() {
     location.hash = 'dashboard';
     return;
   }
-  const [users, employees] = await Promise.all([api('/admin/users'), api('/admin/employees')]);
-  state.adminData = { users, employees };
+  const [users, employees, notificationSettings] = await Promise.all([api('/admin/users'), api('/admin/employees'), api('/admin/notification-settings')]);
+  state.adminData = { users, employees, notificationSettings };
   app.innerHTML = `
     ${pageHead('Bezpieczeństwo i zespół', 'Administracja', 'Konta dostępu są oddzielone od kart pracowników.', `<button class="secondary-button" data-action="employee">＋ Pracownik</button><button class="primary-button" data-action="user">＋ Konto użytkownika</button>`)}
     <div class="admin-grid">
+      ${notificationSettingsForm(notificationSettings)}
       <section class="panel"><header class="panel-header"><div><h2>Użytkownicy systemu</h2><p>${users.length} kont · administrator, doradca i pracownik</p></div></header><div class="table-wrap"><table><thead><tr><th>Użytkownik</th><th>Login</th><th>Poziom dostępu</th><th>Status</th><th></th></tr></thead><tbody>${users.map(user => `<tr><td><span class="cell-title">${escapeHtml(user.display_name)}</span><span class="cell-subtitle">${escapeHtml(user.employee_name || 'Bez powiązania z pracownikiem')}</span></td><td class="mono">${escapeHtml(user.username)}</td><td><span class="role-badge ${user.role}">${({admin:'Administrator',advisor:'Doradca',worker:'Pracownik'})[user.role] || user.role}</span></td><td>${user.active ? statusBadge('Aktywne') : statusBadge('Zablokowane')}</td><td><button class="small-button" data-edit-user="${user.id}">Edytuj</button></td></tr>`).join('')}</tbody></table></div></section>
       <section class="panel"><header class="panel-header"><div><h2>Pracownicy</h2><p>Karty zespołu, przydzielanie prac i zasady wynagrodzeń</p></div></header><div class="table-wrap"><table><thead><tr><th>Pracownik</th><th>Stanowisko</th><th>Stawka / premia</th><th>Zlecenia</th><th></th></tr></thead><tbody>${employees.map(employee => `<tr><td><span class="employee-dot" style="background:${employee.color}"></span><strong>${escapeHtml(employee.name)}</strong></td><td>${escapeHtml(employee.role)}</td><td>${money(employee.hourly_rate)} / j.<span class="cell-subtitle">${employee.labor_commission}% od prac</span></td><td>${employee.order_count}</td><td><button class="small-button" data-edit-employee="${employee.id}">Edytuj</button></td></tr>`).join('')}</tbody></table></div></section>
     </div>`;
+}
+
+function notificationSettingsForm(settings) {
+  const recent = settings.recent_deliveries || [];
+  return `<section class="panel notification-settings"><header class="panel-header"><div><h2>Hermes · powiadomienia Telegram</h2><p>Kontrola terminów i zleceń bez zmian · sprawdzanie co 5 minut</p></div>${settings.enabled ? statusBadge('Aktywne') : statusBadge('Wyłączone')}</header>
+    <form id="notification-settings-form" class="panel-body stack-form">
+      <label class="notification-toggle"><input type="checkbox" name="enabled" ${settings.enabled ? 'checked' : ''}><span><strong>Włącz automatyczne powiadomienia</strong><small>Hermes wysyła jedną zbiorczą wiadomość i pilnuje, aby nie powtarzać jej zbyt często.</small></span></label>
+      <div class="form-grid">
+        <label class="field full"><span>Cel Telegram</span><input name="telegram_target" value="${escapeHtml(settings.telegram_target)}" placeholder="telegram albo telegram:-1001234567890" required><small>Prywatny czat: telegram. Grupa: telegram:-100…</small></label>
+        <label><span>Termin zbliża się za</span><input type="number" name="due_soon_hours" min="0.25" max="168" step="0.25" value="${settings.due_soon_hours}" required><small>godz.</small></label>
+        <label><span>Diagnostyka bez zmian</span><input type="number" name="diagnostic_stale_hours" min="0.25" max="720" step="0.25" value="${settings.diagnostic_stale_hours}" required><small>godz.</small></label>
+        <label><span>Oczekiwanie na części</span><input type="number" name="parts_stale_hours" min="0.25" max="2160" step="0.25" value="${settings.parts_stale_hours}" required><small>godz.</small></label>
+        <label><span>Inny status bez zmian</span><input type="number" name="general_stale_hours" min="0.25" max="720" step="0.25" value="${settings.general_stale_hours}" required><small>godz.</small></label>
+        <label><span>Gotowe · kontakt z klientem</span><input type="number" name="ready_pickup_hours" min="0.25" max="720" step="0.25" value="${settings.ready_pickup_hours}" required><small>godz.</small></label>
+        <label><span>Nie powtarzaj przez</span><input type="number" name="cooldown_hours" min="0.25" max="720" step="0.25" value="${settings.cooldown_hours}" required><small>godz.</small></label>
+        <label><span>Cisza od</span><input type="time" name="quiet_start" value="${escapeHtml(settings.quiet_start)}" required></label>
+        <label><span>Cisza do</span><input type="time" name="quiet_end" value="${escapeHtml(settings.quiet_end)}" required></label>
+      </div>
+      <div class="form-actions"><span>${recent.length ? `Ostatnia wysyłka: ${escapeHtml(recent[0].sent_at)} · ${escapeHtml(recent[0].number)}` : 'Brak wysłanych powiadomień.'}</span><button class="primary-button" type="submit">Zapisz ustawienia</button></div>
+    </form>
+  </section>`;
 }
 
 function userForm(user = {}) {
@@ -1296,6 +1318,12 @@ document.addEventListener('submit', async event => {
     if (event.target.id === 'appointment-form') await submitForm(event.target, '/appointments');
     if (event.target.id === 'message-form') await submitForm(event.target, '/messages');
     if (event.target.id === 'inventory-form') await submitForm(event.target, '/inventory');
+    if (event.target.id === 'notification-settings-form') {
+      const data = Object.fromEntries(new FormData(event.target));
+      data.enabled = event.target.elements.enabled.checked;
+      const result = await api('/admin/notification-settings', {method:'PATCH',body:data});
+      toast(result.message); await renderAdmin();
+    }
     if (event.target.id === 'user-form') await submitForm(event.target, '/admin/users');
     if (event.target.id === 'employee-form') await submitForm(event.target, '/admin/employees');
     if (event.target.id === 'invoice-form') await submitForm(event.target, '/invoices');

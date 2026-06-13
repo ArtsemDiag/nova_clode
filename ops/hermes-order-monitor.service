@@ -1,0 +1,13 @@
+[Unit]
+Description=Nova order notifications through Hermes
+After=network-online.target hermes-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.hermes/nova-monitor.env
+ExecStart=/usr/bin/python3 /opt/nova/ops/hermes-order-monitor.py
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target
