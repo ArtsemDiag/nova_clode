@@ -1,6 +1,6 @@
 const app = document.querySelector('#app');
 const modalLayer = document.querySelector('#modal-layer');
-const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, calendarMonth: null, orderDraft: null, currentOrder: null, salesOrders: [], purchaseInventory: [], scannerStream: null, scanContext: null, scannerMonitor: null };
+const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, calendarMonth: null, calendarView: 'month', orderDraft: null, currentOrder: null, salesOrders: [], purchaseInventory: [], scannerStream: null, scanContext: null, scannerMonitor: null };
 
 const api = async (path, options = {}) => {
   const method = options.method || 'GET';
@@ -52,6 +52,7 @@ const money = (value, currency = 'PLN') => new Intl.NumberFormat('pl-PL', {
 const dayTime = value => value ? new Date(value).toLocaleTimeString('pl-PL', { hour: '2-digit', minute: '2-digit' }) : '—';
 const shortDate = value => value ? new Date(`${value}`.slice(0, 10) + 'T12:00').toLocaleDateString('pl-PL', { day: '2-digit', month: 'short' }) : '—';
 const isoDate = value => `${value.getFullYear()}-${String(value.getMonth()+1).padStart(2,'0')}-${String(value.getDate()).padStart(2,'0')}`;
+const localDateTime = value => `${isoDate(value)}T${String(value.getHours()).padStart(2,'0')}:${String(value.getMinutes()).padStart(2,'0')}`;
 const initials = name => name.split(/\s+/).slice(0, 2).map(x => x[0]).join('').toUpperCase();
 const escapeHtml = value => String(value ?? '').replace(/[&<>'"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[c]));
 
@@ -270,28 +271,67 @@ const clientCard = c => `<article class="client-card" data-client-id="${c.id}" d
   <div class="client-card-head"><div style="display:flex;align-items:center;gap:10px"><span class="client-avatar">${initials(c.name)}</span><div><h3>${escapeHtml(c.name)}</h3><p>${escapeHtml(c.company || c.email || 'Klient indywidualny')}</p></div></div><span>›</span></div>
   <div class="client-stats"><span>Pojazdy<strong>${c.vehicle_count}</strong></span><span>Zlecenia<strong>${c.order_count}</strong></span>${state.auth?.role === 'worker' ? '' : `<span>Obrót<strong>${money(c.lifetime_value)}</strong></span>`}</div></article>`;
 
+function plannerEmployees(items) {
+  const employees = [...state.bootstrap.employees];
+  if (state.auth?.role !== 'worker' && (!employees.length || items.some(item => !item.employee_id))) employees.push({id:'',name:'Nieprzypisane',role:'Do przydzielenia',color:'#98a2b3'});
+  return employees;
+}
+
+function plannerEvent(item, compact = false) {
+  return `<article class="planner-event ${item.order_id ? 'clickable-row' : ''}" ${item.order_id ? `data-order-id="${item.order_id}" title="Otwórz zlecenie"` : ''} style="--item-color:${item.employee_color || '#98a2b3'}">
+    <span class="mono">${dayTime(item.starts_at)}</span><strong>${escapeHtml(item.title)}</strong>${compact ? '' : `<small>${escapeHtml(item.registration)} · ${escapeHtml(item.client_name)}</small>`}
+  </article>`;
+}
+
+function dayPlanner(items, day) {
+  const employees = plannerEmployees(items);
+  return `<div class="day-planner" style="--planner-columns:${Math.max(employees.length,1)}">${employees.map(employee => {
+    const assigned = items.filter(item => String(item.employee_id || '') === String(employee.id || ''));
+    return `<section class="employee-lane"><header><i style="background:${employee.color || '#98a2b3'}"></i><div><strong>${escapeHtml(employee.name)}</strong><small>${escapeHtml(employee.role || '')} · ${assigned.length} zdarzeń</small></div></header><div class="employee-lane-events">${assigned.length ? assigned.map(item => plannerEvent(item)).join('') : '<p>Brak zaplanowanych prac</p>'}</div>${state.auth?.role === 'worker' ? '' : `<button class="lane-plan-button" data-plan-date="${day}" data-plan-employee="${employee.id || ''}">＋ Zaplanuj</button>`}</section>`;
+  }).join('')}</div>`;
+}
+
+function weekPlanner(items, start) {
+  const days = Array.from({length:7},(_,index)=>{const value=new Date(start);value.setDate(start.getDate()+index);return value;});
+  const employees = plannerEmployees(items);
+  return `<div class="week-planner-wrap"><div class="week-planner" style="--planner-rows:${Math.max(employees.length,1)}">
+    <div class="week-planner-corner">Pracownik</div>${days.map(day => { const iso=isoDate(day); const count=items.filter(item=>String(item.starts_at||'').slice(0,10)===iso).length; return `<button class="week-day-head" data-calendar-open-day="${iso}"><span>${day.toLocaleDateString('pl-PL',{weekday:'short'})}</span><strong>${day.getDate()}</strong><small>${count} zd.</small></button>`}).join('')}
+    ${employees.map(employee => `<div class="week-employee"><i style="background:${employee.color || '#98a2b3'}"></i><strong>${escapeHtml(employee.name)}</strong><small>${escapeHtml(employee.role || '')}</small></div>${days.map(day => { const iso=isoDate(day); const assigned=items.filter(item=>String(item.employee_id||'')===String(employee.id||'')&&String(item.starts_at||'').slice(0,10)===iso); return `<div class="week-cell">${assigned.map(item=>plannerEvent(item,true)).join('')}${state.auth?.role==='worker'?'':`<button data-plan-date="${iso}" data-plan-employee="${employee.id||''}" aria-label="Zaplanuj dla ${escapeHtml(employee.name)} ${iso}">＋</button>`}</div>`}).join('')}`).join('')}
+  </div></div>`;
+}
+
 async function renderCalendar() {
   const day = state.calendarDate || state.bootstrap.today;
   const base = new Date(`${day}T12:00`);
-  const monthBase = state.calendarMonth ? new Date(`${state.calendarMonth}-01T12:00`) : new Date(base.getFullYear(), base.getMonth(), 1, 12);
-  state.calendarMonth = `${monthBase.getFullYear()}-${String(monthBase.getMonth()+1).padStart(2,'0')}`;
-  const monthStart = new Date(monthBase.getFullYear(), monthBase.getMonth(), 1, 12);
-  const gridStart = new Date(monthStart); gridStart.setDate(1 - ((monthStart.getDay()+6)%7));
-  const gridEnd = new Date(gridStart); gridEnd.setDate(gridStart.getDate()+41);
-  const [items, monthItems] = await Promise.all([
-    api(`/appointments?date=${day}`),
-    api(`/appointments?date_from=${isoDate(gridStart)}&date_to=${isoDate(gridEnd)}`),
-  ]);
-  const eventCounts = monthItems.reduce((counts,item) => { const key=String(item.starts_at||'').slice(0,10); counts[key]=(counts[key]||0)+1; return counts; },{});
-  const days = Array.from({length:42},(_,i)=>{const d=new Date(gridStart);d.setDate(gridStart.getDate()+i);return d;});
+  const view = state.calendarView || 'month';
+  let content = '';
+  let periodLabel = '';
+  if (view === 'month') {
+    const monthBase = state.calendarMonth ? new Date(`${state.calendarMonth}-01T12:00`) : new Date(base.getFullYear(), base.getMonth(), 1, 12);
+    state.calendarMonth = `${monthBase.getFullYear()}-${String(monthBase.getMonth()+1).padStart(2,'0')}`;
+    const monthStart = new Date(monthBase.getFullYear(), monthBase.getMonth(), 1, 12);
+    const gridStart = new Date(monthStart); gridStart.setDate(1 - ((monthStart.getDay()+6)%7));
+    const gridEnd = new Date(gridStart); gridEnd.setDate(gridStart.getDate()+41);
+    const [items, monthItems] = await Promise.all([api(`/appointments?date=${day}`),api(`/appointments?date_from=${isoDate(gridStart)}&date_to=${isoDate(gridEnd)}`)]);
+    const eventCounts = monthItems.reduce((counts,item) => { const key=String(item.starts_at||'').slice(0,10); counts[key]=(counts[key]||0)+1; return counts; },{});
+    const days = Array.from({length:42},(_,i)=>{const d=new Date(gridStart);d.setDate(gridStart.getDate()+i);return d;});
+    periodLabel = monthBase.toLocaleDateString('pl-PL',{month:'long',year:'numeric'});
+    content = `<section class="panel month-calendar"><div class="month-weekdays">${['Pon','Wt','Śr','Czw','Pt','Sob','Niedz'].map(x=>`<span>${x}</span>`).join('')}</div><div class="month-grid">${days.map(d => { const iso=isoDate(d); const count=eventCounts[iso]||0; const outside=d.getMonth()!==monthBase.getMonth(); return `<button class="month-day ${iso===day?'active':''} ${outside?'outside':''}" data-day="${iso}" aria-label="${d.toLocaleDateString('pl-PL',{day:'numeric',month:'long'})}${count?`, ${count} zdarzeń`:''}"><span>${d.getDate()}</span>${count?`<b>${count}</b>`:'<i></i>'}</button>`}).join('')}</div></section><section class="panel"><header class="panel-header"><div><h2>${base.toLocaleDateString('pl-PL',{weekday:'long',day:'numeric',month:'long'})}</h2><p>${items.length} zdarzeń · wizyty, zakończenia i wydania pojazdów</p></div></header><div class="panel-body">${timeline(items)}</div></section>`;
+  } else if (view === 'week') {
+    const monday = new Date(base); monday.setDate(base.getDate()-((base.getDay()+6)%7));
+    const sunday = new Date(monday); sunday.setDate(monday.getDate()+6);
+    const items = await api(`/appointments?date_from=${isoDate(monday)}&date_to=${isoDate(sunday)}`);
+    periodLabel = `${monday.toLocaleDateString('pl-PL',{day:'numeric',month:'short'})} – ${sunday.toLocaleDateString('pl-PL',{day:'numeric',month:'short',year:'numeric'})}`;
+    content = `<section class="panel planner-panel">${weekPlanner(items,monday)}</section>`;
+  } else {
+    const items = await api(`/appointments?date=${day}`);
+    periodLabel = base.toLocaleDateString('pl-PL',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+    content = `<section class="panel planner-panel">${dayPlanner(items,day)}</section>`;
+  }
   app.innerHTML = `
-    ${pageHead('Planowanie', state.auth?.role === 'worker' ? 'Mój terminarz' : 'Terminarz zespołu', state.auth?.role === 'worker' ? 'Wizyty i zadania przypisane do Ciebie.' : 'Przeciążeń w grafiku nie trzeba odkrywać po fakcie.', `<button class="secondary-button" id="calendar-today">Dzisiaj</button>${state.auth?.role === 'worker' ? '' : '<button class="primary-button" data-action="appointment">＋ Nowa wizyta</button>'}`)}
-    <section class="panel month-calendar">
-      <header class="month-calendar-head"><button class="icon-button" data-calendar-month="-1" aria-label="Poprzedni miesiąc">‹</button><div><h2>${monthBase.toLocaleDateString('pl-PL',{month:'long',year:'numeric'})}</h2><p>Wybierz dzień, aby otworzyć jego harmonogram</p></div><button class="icon-button" data-calendar-month="1" aria-label="Następny miesiąc">›</button></header>
-      <div class="month-weekdays">${['Pon','Wt','Śr','Czw','Pt','Sob','Niedz'].map(x=>`<span>${x}</span>`).join('')}</div>
-      <div class="month-grid">${days.map(d => { const iso=isoDate(d); const count=eventCounts[iso]||0; const outside=d.getMonth()!==monthBase.getMonth(); return `<button class="month-day ${iso===day?'active':''} ${outside?'outside':''}" data-day="${iso}" aria-label="${d.toLocaleDateString('pl-PL',{day:'numeric',month:'long'})}${count?`, ${count} zdarzeń`:''}"><span>${d.getDate()}</span>${count?`<b>${count}</b>`:'<i></i>'}</button>`}).join('')}</div>
-    </section>
-    <section class="panel"><header class="panel-header"><div><h2>${base.toLocaleDateString('pl-PL',{weekday:'long',day:'numeric',month:'long'})}</h2><p>${items.length} zdarzeń · wizyty, zakończenia i wydania pojazdów</p></div></header><div class="panel-body">${timeline(items)}</div></section>`;
+    ${pageHead('Planowanie', state.auth?.role === 'worker' ? 'Mój terminarz' : 'Planer zespołu', state.auth?.role === 'worker' ? 'Wizyty i zadania przypisane do Ciebie.' : 'Przydzielaj prace i kontroluj obciążenie pracowników.', state.auth?.role === 'worker' ? '' : '<button class="primary-button" data-action="appointment">＋ Nowa wizyta</button>')}
+    <section class="calendar-toolbar"><div class="calendar-view-switch">${[['day','Dzień'],['week','Tydzień'],['month','Miesiąc']].map(([key,label])=>`<button class="${view===key?'active':''}" data-calendar-view="${key}">${label}</button>`).join('')}</div><div class="calendar-period-nav"><button class="icon-button" data-calendar-shift="-1" aria-label="Poprzedni okres">‹</button><strong>${periodLabel}</strong><button class="icon-button" data-calendar-shift="1" aria-label="Następny okres">›</button></div><button class="secondary-button" id="calendar-today">Dzisiaj</button></section>
+    ${content}`;
 }
 
 async function renderInventory() {
@@ -764,9 +804,10 @@ function vehicleForm(clientId, fromOrder = false) {
   </form>`;
 }
 
-function appointmentForm() {
-  const firstClient = state.bootstrap.clients[0]?.id; const now = new Date(); now.setHours(now.getHours()+1,0,0,0); now.setMinutes(now.getMinutes()-now.getTimezoneOffset()); const end=new Date(now);end.setHours(end.getHours()+1);
-  return `<form class="form-grid" id="appointment-form"><div class="field"><label>Klient *</label><select name="client_id" id="appointment-client">${clientOptions(firstClient)}</select></div><div class="field"><label>Pojazd *</label><select name="vehicle_id" id="appointment-vehicle">${vehicleOptions(firstClient)}</select></div><div class="field full"><label>Powód wizyty *</label><input name="title" required placeholder="np. Wymiana opon"></div><div class="field"><label>Od *</label><input type="datetime-local" name="starts_at" required value="${now.toISOString().slice(0,16)}"></div><div class="field"><label>Do *</label><input type="datetime-local" name="ends_at" required value="${end.toISOString().slice(0,16)}"></div><div class="field full"><label>Pracownik</label><select name="employee_id"><option value="">Nieprzypisany</option>${employeeOptions()}</select></div><div class="field full"><label>Notatka</label><textarea name="notes"></textarea></div><div class="form-actions"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Zaplanuj wizytę</button></div></form>`;
+function appointmentForm(options = {}) {
+  const firstClient = state.bootstrap.clients[0]?.id; const now = new Date(); now.setHours(now.getHours()+1,0,0,0);
+  const start = options.date ? new Date(`${options.date}T08:00`) : now; const end=new Date(start);end.setHours(end.getHours()+1);
+  return `<form class="form-grid" id="appointment-form"><div class="field"><label>Klient *</label><select name="client_id" id="appointment-client">${clientOptions(firstClient)}</select></div><div class="field"><label>Pojazd *</label><select name="vehicle_id" id="appointment-vehicle">${vehicleOptions(firstClient)}</select></div><div class="field full"><label>Powód wizyty *</label><input name="title" required placeholder="np. Wymiana opon"></div><div class="field"><label>Od *</label><input type="datetime-local" name="starts_at" required value="${localDateTime(start)}"></div><div class="field"><label>Do *</label><input type="datetime-local" name="ends_at" required value="${localDateTime(end)}"></div><div class="field full"><label>Pracownik</label><select name="employee_id"><option value="">Nieprzypisany</option>${employeeOptions(options.employeeId)}</select></div><div class="field full"><label>Notatka</label><textarea name="notes"></textarea></div><div class="form-actions"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Zaplanuj wizytę</button></div></form>`;
 }
 
 function messageForm() { const c=state.bootstrap.clients[0]; return `<form class="form-grid" id="message-form"><div class="field"><label>Klient *</label><select name="client_id" id="message-client">${clientOptions(c?.id)}</select></div><div class="field"><label>Telefon *</label><input name="phone" id="message-phone" value="${escapeHtml(c?.phone||'')}" required></div><div class="field full"><label>Szablon</label><select id="message-template"><option value="">Własna wiadomość</option><option value="Przypominamy o zaplanowanej wizycie w Auto Centrum Nova. W razie zmian prosimy o kontakt.">Przypomnienie o wizycie</option><option value="Dzień dobry, Państwa pojazd jest gotowy do odbioru. Zapraszamy do Auto Centrum Nova.">Auto gotowe do odbioru</option><option value="Zapraszamy na sezonową wymianę opon. Zarezerwuj dogodny termin w Auto Centrum Nova.">Akcja sezonowa</option></select></div><div class="field full"><label>Treść wiadomości *</label><textarea name="body" id="message-body" maxlength="480" required></textarea><small><span id="sms-count">0</span>/480 znaków</small></div><div class="form-actions"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Wyślij SMS</button></div></form>`; }
@@ -1218,16 +1259,21 @@ document.addEventListener('click', async event => {
   const status = event.target.closest('[data-order-status]'); if (status) showStatusMenu(status.dataset.orderStatus);
   const setStatus = event.target.closest('[data-set-status]'); if (setStatus) { await api(`/orders/${setStatus.dataset.id}`, {method:'PATCH',body:{status:setStatus.dataset.setStatus}}); closeModal(); toast('Status zlecenia zaktualizowany'); navigate(state.route); }
   const stock = event.target.closest('[data-stock-delta]'); if (stock) { await api(`/inventory/${stock.dataset.stockId}`, {method:'PATCH',body:{delta:Number(stock.dataset.stockDelta)}}); toast('Stan magazynowy zaktualizowany'); renderInventory(); }
-  const month = event.target.closest('[data-calendar-month]');
-  if (month) {
-    const current = new Date(`${state.calendarMonth}-01T12:00`);
-    current.setMonth(current.getMonth()+Number(month.dataset.calendarMonth));
-    state.calendarMonth = `${current.getFullYear()}-${String(current.getMonth()+1).padStart(2,'0')}`;
-    state.calendarDate = isoDate(current);
+  const calendarView = event.target.closest('[data-calendar-view]');
+  if (calendarView) { state.calendarView=calendarView.dataset.calendarView; return renderCalendar(); }
+  const calendarShift = event.target.closest('[data-calendar-shift]');
+  if (calendarShift) {
+    const current = new Date(`${state.calendarDate || state.bootstrap.today}T12:00`);
+    const amount = Number(calendarShift.dataset.calendarShift);
+    if (state.calendarView === 'month') current.setMonth(current.getMonth()+amount,1);
+    else current.setDate(current.getDate()+amount*(state.calendarView === 'week'?7:1));
+    state.calendarDate = isoDate(current); state.calendarMonth=state.calendarDate.slice(0,7);
     return renderCalendar();
   }
   if (event.target.closest('#calendar-today')) { state.calendarDate=state.bootstrap.today; state.calendarMonth=state.bootstrap.today.slice(0,7); return renderCalendar(); }
   const day = event.target.closest('[data-day]'); if (day) { state.calendarDate=day.dataset.day; state.calendarMonth=day.dataset.day.slice(0,7); return renderCalendar(); }
+  const openDay = event.target.closest('[data-calendar-open-day]'); if (openDay) { state.calendarDate=openDay.dataset.calendarOpenDay; state.calendarMonth=state.calendarDate.slice(0,7); state.calendarView='day'; return renderCalendar(); }
+  const plan = event.target.closest('[data-plan-date]'); if (plan) return openModal({title:'Zaplanuj wizytę',eyebrow:'Planer pracownika',content:appointmentForm({date:plan.dataset.planDate,employeeId:plan.dataset.planEmployee})});
   const searchResult = event.target.closest('[data-search-route]'); if (searchResult) { closeModal(); location.hash=searchResult.dataset.searchRoute; }
   const addItem = event.target.closest('[data-add-item]');
   if (addItem) {
