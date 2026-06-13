@@ -969,6 +969,15 @@ def calendar_events(db, day, employee_id=None, active_orders_only=False):
     return sorted(events, key=lambda item: (item.get("starts_at") or "", str(item.get("id"))))
 
 
+def calendar_events_range(db, start_day, end_day, employee_id=None, active_orders_only=False):
+    events = []
+    current = start_day
+    while current <= end_day:
+        events.extend(calendar_events(db, current.isoformat(), employee_id, active_orders_only))
+        current += timedelta(days=1)
+    return events
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(FRONTEND), **kwargs)
@@ -1575,12 +1584,24 @@ class Handler(SimpleHTTPRequestHandler):
                     client["orders"] = joined_orders(db, "WHERE o.client_id=?", (client_id,))
                 return self.json_response(client)
             if path == "/api/appointments":
+                range_start = query.get("date_from", [""])[0]
+                range_end = query.get("date_to", [""])[0]
+                employee_id = user["employee_id"] if user["role"] == ROLE_WORKER else None
+                if range_start or range_end:
+                    try:
+                        start_day = date.fromisoformat(range_start)
+                        end_day = date.fromisoformat(range_end)
+                    except ValueError:
+                        return self.json_response({"error": "Nieprawidłowy zakres terminarza"}, 400)
+                    if end_day < start_day or (end_day - start_day).days > 62:
+                        return self.json_response({"error": "Zakres terminarza może obejmować maksymalnie 63 dni"}, 400)
+                    data = calendar_events_range(db, start_day, end_day, employee_id, user["role"] == ROLE_WORKER)
+                    return self.json_response(data)
                 day = query.get("date", [str(date.today())])[0]
                 try:
                     date.fromisoformat(day)
                 except ValueError:
                     return self.json_response({"error": "Nieprawidłowa data terminarza"}, 400)
-                employee_id = user["employee_id"] if user["role"] == ROLE_WORKER else None
                 data = calendar_events(db, day, employee_id, user["role"] == ROLE_WORKER)
                 return self.json_response(data)
             if path == "/api/inventory":

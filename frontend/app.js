@@ -1,6 +1,6 @@
 const app = document.querySelector('#app');
 const modalLayer = document.querySelector('#modal-layer');
-const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, orderDraft: null, currentOrder: null, salesOrders: [], purchaseInventory: [], scannerStream: null, scanContext: null, scannerMonitor: null };
+const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, calendarMonth: null, orderDraft: null, currentOrder: null, salesOrders: [], purchaseInventory: [], scannerStream: null, scanContext: null, scannerMonitor: null };
 
 const api = async (path, options = {}) => {
   const method = options.method || 'GET';
@@ -51,6 +51,7 @@ const money = (value, currency = 'PLN') => new Intl.NumberFormat('pl-PL', {
 
 const dayTime = value => value ? new Date(value).toLocaleTimeString('pl-PL', { hour: '2-digit', minute: '2-digit' }) : '—';
 const shortDate = value => value ? new Date(`${value}`.slice(0, 10) + 'T12:00').toLocaleDateString('pl-PL', { day: '2-digit', month: 'short' }) : '—';
+const isoDate = value => `${value.getFullYear()}-${String(value.getMonth()+1).padStart(2,'0')}-${String(value.getDate()).padStart(2,'0')}`;
 const initials = name => name.split(/\s+/).slice(0, 2).map(x => x[0]).join('').toUpperCase();
 const escapeHtml = value => String(value ?? '').replace(/[&<>'"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[c]));
 
@@ -271,13 +272,25 @@ const clientCard = c => `<article class="client-card" data-client-id="${c.id}" d
 
 async function renderCalendar() {
   const day = state.calendarDate || state.bootstrap.today;
-  const items = await api(`/appointments?date=${day}`);
   const base = new Date(`${day}T12:00`);
-  const monday = new Date(base); monday.setDate(base.getDate() - ((base.getDay()+6)%7));
-  const days = Array.from({length:7},(_,i)=>{const d=new Date(monday);d.setDate(monday.getDate()+i);return d;});
+  const monthBase = state.calendarMonth ? new Date(`${state.calendarMonth}-01T12:00`) : new Date(base.getFullYear(), base.getMonth(), 1, 12);
+  state.calendarMonth = `${monthBase.getFullYear()}-${String(monthBase.getMonth()+1).padStart(2,'0')}`;
+  const monthStart = new Date(monthBase.getFullYear(), monthBase.getMonth(), 1, 12);
+  const gridStart = new Date(monthStart); gridStart.setDate(1 - ((monthStart.getDay()+6)%7));
+  const gridEnd = new Date(gridStart); gridEnd.setDate(gridStart.getDate()+41);
+  const [items, monthItems] = await Promise.all([
+    api(`/appointments?date=${day}`),
+    api(`/appointments?date_from=${isoDate(gridStart)}&date_to=${isoDate(gridEnd)}`),
+  ]);
+  const eventCounts = monthItems.reduce((counts,item) => { const key=String(item.starts_at||'').slice(0,10); counts[key]=(counts[key]||0)+1; return counts; },{});
+  const days = Array.from({length:42},(_,i)=>{const d=new Date(gridStart);d.setDate(gridStart.getDate()+i);return d;});
   app.innerHTML = `
     ${pageHead('Planowanie', state.auth?.role === 'worker' ? 'Mój terminarz' : 'Terminarz zespołu', state.auth?.role === 'worker' ? 'Wizyty i zadania przypisane do Ciebie.' : 'Przeciążeń w grafiku nie trzeba odkrywać po fakcie.', `<button class="secondary-button" id="calendar-today">Dzisiaj</button>${state.auth?.role === 'worker' ? '' : '<button class="primary-button" data-action="appointment">＋ Nowa wizyta</button>'}`)}
-    <div class="week-strip">${days.map(d => { const iso=d.toISOString().slice(0,10); return `<button class="day-chip ${iso===day?'active':''}" data-day="${iso}">${d.toLocaleDateString('pl-PL',{weekday:'short'})}<strong>${d.getDate()}</strong></button>`}).join('')}</div>
+    <section class="panel month-calendar">
+      <header class="month-calendar-head"><button class="icon-button" data-calendar-month="-1" aria-label="Poprzedni miesiąc">‹</button><div><h2>${monthBase.toLocaleDateString('pl-PL',{month:'long',year:'numeric'})}</h2><p>Wybierz dzień, aby otworzyć jego harmonogram</p></div><button class="icon-button" data-calendar-month="1" aria-label="Następny miesiąc">›</button></header>
+      <div class="month-weekdays">${['Pon','Wt','Śr','Czw','Pt','Sob','Niedz'].map(x=>`<span>${x}</span>`).join('')}</div>
+      <div class="month-grid">${days.map(d => { const iso=isoDate(d); const count=eventCounts[iso]||0; const outside=d.getMonth()!==monthBase.getMonth(); return `<button class="month-day ${iso===day?'active':''} ${outside?'outside':''}" data-day="${iso}" aria-label="${d.toLocaleDateString('pl-PL',{day:'numeric',month:'long'})}${count?`, ${count} zdarzeń`:''}"><span>${d.getDate()}</span>${count?`<b>${count}</b>`:'<i></i>'}</button>`}).join('')}</div>
+    </section>
     <section class="panel"><header class="panel-header"><div><h2>${base.toLocaleDateString('pl-PL',{weekday:'long',day:'numeric',month:'long'})}</h2><p>${items.length} zdarzeń · wizyty, zakończenia i wydania pojazdów</p></div></header><div class="panel-body">${timeline(items)}</div></section>`;
 }
 
@@ -1205,7 +1218,16 @@ document.addEventListener('click', async event => {
   const status = event.target.closest('[data-order-status]'); if (status) showStatusMenu(status.dataset.orderStatus);
   const setStatus = event.target.closest('[data-set-status]'); if (setStatus) { await api(`/orders/${setStatus.dataset.id}`, {method:'PATCH',body:{status:setStatus.dataset.setStatus}}); closeModal(); toast('Status zlecenia zaktualizowany'); navigate(state.route); }
   const stock = event.target.closest('[data-stock-delta]'); if (stock) { await api(`/inventory/${stock.dataset.stockId}`, {method:'PATCH',body:{delta:Number(stock.dataset.stockDelta)}}); toast('Stan magazynowy zaktualizowany'); renderInventory(); }
-  const day = event.target.closest('[data-day]'); if (day) { state.calendarDate=day.dataset.day; renderCalendar(); }
+  const month = event.target.closest('[data-calendar-month]');
+  if (month) {
+    const current = new Date(`${state.calendarMonth}-01T12:00`);
+    current.setMonth(current.getMonth()+Number(month.dataset.calendarMonth));
+    state.calendarMonth = `${current.getFullYear()}-${String(current.getMonth()+1).padStart(2,'0')}`;
+    state.calendarDate = isoDate(current);
+    return renderCalendar();
+  }
+  if (event.target.closest('#calendar-today')) { state.calendarDate=state.bootstrap.today; state.calendarMonth=state.bootstrap.today.slice(0,7); return renderCalendar(); }
+  const day = event.target.closest('[data-day]'); if (day) { state.calendarDate=day.dataset.day; state.calendarMonth=day.dataset.day.slice(0,7); return renderCalendar(); }
   const searchResult = event.target.closest('[data-search-route]'); if (searchResult) { closeModal(); location.hash=searchResult.dataset.searchRoute; }
   const addItem = event.target.closest('[data-add-item]');
   if (addItem) {

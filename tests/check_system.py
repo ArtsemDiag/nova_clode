@@ -206,6 +206,8 @@ def main():
         status, calendar = advisor.request(f"/appointments?date={today}")
         check(status == 200 and any(item.get("order_id") == order["id"] and item.get("event_kind") == "Planowane zakończenie" for item in calendar), "termin zlecenia pojawia się w kalendarzu")
         check(any(item.get("order_id") == order["id"] and item.get("event_kind") == "Wydanie pojazdu" for item in calendar), "data wydania pojazdu pojawia się w kalendarzu")
+        status, calendar_range = advisor.request(f"/appointments?date_from={today}&date_to={today}")
+        check(status == 200 and len(calendar_range) >= 2, "terminarz obsługuje widok zakresu dla kalendarza miesięcznego")
         status, detail = advisor.request(f"/orders/{order['id']}")
         check(status == 200 and len(detail["items"]) == 2 and detail["photo_limit"] == 10, "karta zlecenia zapisuje pozycje i galerię")
 
