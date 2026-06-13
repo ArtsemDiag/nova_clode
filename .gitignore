@@ -1,4 +1,5 @@
 data/*.db
+data/*.db-*
 data/initial-admin.txt
 data/order_photos/
 data/recognize_document
