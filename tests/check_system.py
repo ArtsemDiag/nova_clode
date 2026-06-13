@@ -89,6 +89,7 @@ def cleanup(marker):
             db.execute(f"DELETE FROM purchases WHERE id IN ({placeholders})", purchase_ids)
         db.execute("DELETE FROM inventory WHERE sku=? OR sku LIKE 'TEST-%'", (marker,))
         db.execute("DELETE FROM app_users WHERE username LIKE ?", (marker.lower() + "%",))
+        db.execute("DELETE FROM login_attempts WHERE identifier LIKE ?", ("%" + marker.lower() + "%",))
         db.execute("DELETE FROM employees WHERE name=?", (marker,))
         db.commit()
 
@@ -101,8 +102,14 @@ def main():
     worker = ApiClient()
     anonymous = ApiClient()
     try:
+        status, health = anonymous.request("/health")
+        check(status == 200 and health.get("status") == "ok" and health.get("database") == "ready", "publiczny healthcheck potwierdza gotowość serwera")
         status, _ = anonymous.request("/bootstrap")
         check(status == 401, "niezalogowane API jest zablokowane")
+        for _ in range(5):
+            status, _ = anonymous.request("/auth/login", "POST", {"username": marker.lower() + ".blocked", "password": "0000"}, csrf=False)
+        status, blocked = anonymous.request("/auth/login", "POST", {"username": marker.lower() + ".blocked", "password": "0000"}, csrf=False)
+        check(status == 429 and blocked.get("code") == "LOGIN_RATE_LIMIT", "serwer trwale blokuje automatyczne zgadywanie PIN-u")
 
         admin_login, admin_password = initial_admin_credentials()
         status, session = admin.login(admin_login, admin_password)

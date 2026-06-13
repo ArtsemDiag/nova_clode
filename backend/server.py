@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+import csv
 import json
 import hashlib
 import hmac
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -20,17 +22,19 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "frontend"
-DATA_DIR = ROOT / "data"
-DB_PATH = DATA_DIR / "workshop.db"
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(ROOT / "data"))).expanduser().resolve()
+DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "workshop.db"))).expanduser().resolve()
 OCR_SOURCE = ROOT / "backend" / "recognize_document.m"
 OCR_BINARY = DATA_DIR / "recognize_document"
 PHOTO_DIR = DATA_DIR / "order_photos"
+APP_VERSION = os.environ.get("APP_VERSION", "development")
+OCR_ENGINE = os.environ.get("OCR_ENGINE", "auto").strip().lower()
+OCR_LANG = os.environ.get("OCR_LANG", "pol+eng").strip() or "pol+eng"
 MAX_ORDER_PHOTOS = 10
 MAX_PHOTO_SIZE = 15 * 1024 * 1024
 SESSION_COOKIE = "nova_session"
 SESSION_HOURS = 12
 PASSWORD_ITERATIONS = 310_000
-LOGIN_ATTEMPTS = {}
 ROLE_ADMIN = "admin"
 ROLE_ADVISOR = "advisor"
 ROLE_WORKER = "worker"
@@ -138,9 +142,10 @@ def order_photo_rows(db, order_id):
 
 
 def connection():
-    db = sqlite3.connect(DB_PATH)
+    db = sqlite3.connect(DB_PATH, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
+    db.execute("PRAGMA busy_timeout = 10000")
     return db
 
 
@@ -148,7 +153,7 @@ def rows(db, sql, params=()):
     return [dict(row) for row in db.execute(sql, params).fetchall()]
 
 
-def ensure_ocr_binary():
+def ensure_apple_ocr_binary():
     if OCR_BINARY.exists() and OCR_BINARY.stat().st_mtime >= OCR_SOURCE.stat().st_mtime:
         return
     command = [
@@ -159,6 +164,92 @@ def ensure_ocr_binary():
     result = subprocess.run(command, capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "Nie udało się przygotować modułu OCR")
+
+
+def apple_ocr_blocks(image_path):
+    ensure_apple_ocr_binary()
+    result = subprocess.run([str(OCR_BINARY), str(image_path)], capture_output=True, text=True, timeout=45)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Nie udało się rozpoznać dokumentu")
+    return json.loads(result.stdout).get("blocks", [])
+
+
+def tesseract_ocr_blocks(image_path):
+    executable = shutil.which("tesseract")
+    if not executable:
+        raise RuntimeError("Na serwerze nie zainstalowano Tesseract OCR")
+    prepared_path = None
+    source_path = Path(image_path)
+    converter = shutil.which("magick") or shutil.which("convert")
+    if source_path.suffix.lower() in {".heic", ".heif"}:
+        if not converter:
+            raise RuntimeError("Obsługa HEIC wymaga ImageMagick; użyj zdjęcia JPEG lub PNG")
+        with tempfile.NamedTemporaryFile(dir=DATA_DIR, suffix=".jpg", delete=False) as converted:
+            prepared_path = Path(converted.name)
+        command = [converter, str(source_path), "-auto-orient", str(prepared_path)]
+        converted = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        if converted.returncode:
+            prepared_path.unlink(missing_ok=True)
+            raise RuntimeError(converted.stderr.strip() or "Nie udało się przekonwertować zdjęcia HEIC")
+        source_path = prepared_path
+    try:
+        command = [executable, str(source_path), "stdout", "-l", OCR_LANG, "--psm", "6", "tsv"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=45)
+        if result.returncode and OCR_LANG != "eng":
+            command[command.index(OCR_LANG)] = "eng"
+            result = subprocess.run(command, capture_output=True, text=True, timeout=45)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or "Tesseract nie rozpoznał dokumentu")
+        reader = csv.DictReader(result.stdout.splitlines(), delimiter="\t")
+        lines = {}
+        page_width = page_height = 1
+        for row in reader:
+            try:
+                width, height = int(row.get("width") or 0), int(row.get("height") or 0)
+                left, top = int(row.get("left") or 0), int(row.get("top") or 0)
+                level = int(row.get("level") or 0)
+            except ValueError:
+                continue
+            if level == 1:
+                page_width, page_height = max(width, 1), max(height, 1)
+            text = str(row.get("text") or "").strip()
+            if not text:
+                continue
+            key = tuple(row.get(name, "0") for name in ("page_num", "block_num", "par_num", "line_num"))
+            line = lines.setdefault(key, {"words": [], "left": left, "top": top, "right": left + width, "bottom": top + height, "confidence": []})
+            line["words"].append(text)
+            line["left"], line["top"] = min(line["left"], left), min(line["top"], top)
+            line["right"], line["bottom"] = max(line["right"], left + width), max(line["bottom"], top + height)
+            try:
+                confidence = float(row.get("conf") or -1)
+                if confidence >= 0:
+                    line["confidence"].append(confidence / 100)
+            except ValueError:
+                pass
+        blocks = []
+        for line in lines.values():
+            blocks.append({
+                "text": " ".join(line["words"]),
+                "x": line["left"] / page_width,
+                "y": 1 - line["bottom"] / page_height,
+                "width": (line["right"] - line["left"]) / page_width,
+                "height": (line["bottom"] - line["top"]) / page_height,
+                "confidence": sum(line["confidence"]) / len(line["confidence"]) if line["confidence"] else 0,
+            })
+        if not blocks:
+            raise RuntimeError("Nie znaleziono czytelnego tekstu na dokumencie")
+        return blocks
+    finally:
+        if prepared_path:
+            prepared_path.unlink(missing_ok=True)
+
+
+def recognize_document_blocks(image_path):
+    if OCR_ENGINE == "apple" or (OCR_ENGINE == "auto" and shutil.which("xcrun")):
+        return apple_ocr_blocks(image_path)
+    if OCR_ENGINE not in {"auto", "tesseract"}:
+        raise RuntimeError(f"Nieobsługiwany silnik OCR: {OCR_ENGINE}")
+    return tesseract_ocr_blocks(image_path)
 
 
 def normalize_document_text(value):
@@ -277,8 +368,11 @@ def parse_registration_document(blocks):
 
 
 def init_db():
-    DATA_DIR.mkdir(exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connection() as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA synchronous = NORMAL")
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS clients (
@@ -330,6 +424,13 @@ def init_db():
                 expires_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                identifier TEXT NOT NULL,
+                attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS login_attempts_identifier_time
+                ON login_attempts(identifier,attempted_at);
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 number TEXT UNIQUE,
@@ -752,6 +853,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+        if os.environ.get("COOKIE_SECURE") == "1":
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         super().end_headers()
 
     def json_response(self, payload, status=HTTPStatus.OK, extra_headers=None):
@@ -776,6 +879,13 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             return ""
         return cookie[name].value if name in cookie else ""
+
+    def client_ip(self):
+        if os.environ.get("TRUST_PROXY") == "1":
+            forwarded = self.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
+            if forwarded:
+                return forwarded
+        return self.client_address[0]
 
     def current_user(self):
         token = self.cookie_value(SESSION_COOKIE)
@@ -842,6 +952,13 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/health":
+            try:
+                with connection() as db:
+                    db.execute("SELECT 1").fetchone()
+                return self.json_response({"status": "ok", "version": APP_VERSION, "database": "ready", "ocr": OCR_ENGINE})
+            except sqlite3.Error:
+                return self.json_response({"status": "error", "database": "unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
         if parsed.path == "/api/auth/me":
             user = self.current_user()
             if not user:
@@ -885,23 +1002,28 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def login(self, data):
-        ip = self.client_address[0]
-        now = time.time()
+        ip = self.client_ip()
         username = str(data.get("username", "")).strip()
-        attempt_key = f"{ip}:{username.casefold()}"
-        attempts = [stamp for stamp in LOGIN_ATTEMPTS.get(attempt_key, []) if now - stamp < 900]
-        if len(attempts) >= 5:
-            return self.json_response({"error": "Zbyt wiele prób logowania. Spróbuj ponownie za 15 minut.", "code": "LOGIN_RATE_LIMIT"}, HTTPStatus.TOO_MANY_REQUESTS)
+        user_key = f"user:{username.casefold()}"
+        ip_key = f"ip:{ip}"
         password = str(data.get("password", ""))
         with connection() as db:
+            cutoff = (datetime.now() - timedelta(minutes=15)).isoformat(timespec="seconds")
+            db.execute("DELETE FROM login_attempts WHERE attempted_at<?", (cutoff,))
+            user_attempts = db.execute("SELECT COUNT(*) FROM login_attempts WHERE identifier=?", (user_key,)).fetchone()[0]
+            ip_attempts = db.execute("SELECT COUNT(*) FROM login_attempts WHERE identifier=?", (ip_key,)).fetchone()[0]
+            if user_attempts >= 5 or ip_attempts >= 30:
+                db.commit()
+                return self.json_response({"error": "Zbyt wiele prób logowania. Spróbuj ponownie za 15 minut.", "code": "LOGIN_RATE_LIMIT"}, HTTPStatus.TOO_MANY_REQUESTS)
             user = db.execute("SELECT * FROM app_users WHERE username=? COLLATE NOCASE", (username,)).fetchone()
             valid = bool(user and user["active"] and password_valid(password, user["password_hash"]))
             if not valid:
-                attempts.append(now)
-                LOGIN_ATTEMPTS[attempt_key] = attempts
+                attempted_at = datetime.now().isoformat(timespec="seconds")
+                db.executemany("INSERT INTO login_attempts(identifier,attempted_at) VALUES(?,?)", ((user_key, attempted_at), (ip_key, attempted_at)))
+                db.commit()
                 time.sleep(0.15)
                 return self.json_response({"error": "Nieprawidłowy login lub hasło", "code": "LOGIN_FAILED"}, HTTPStatus.UNAUTHORIZED)
-            LOGIN_ATTEMPTS.pop(attempt_key, None)
+            db.execute("DELETE FROM login_attempts WHERE identifier IN (?,?)", (user_key, ip_key))
             token = secrets.token_urlsafe(32)
             csrf = secrets.token_urlsafe(24)
             expires_at = (datetime.now() + timedelta(hours=SESSION_HOURS)).isoformat(timespec="seconds")
@@ -1015,19 +1137,19 @@ class Handler(SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         if length <= 0 or length > 20 * 1024 * 1024:
             return self.json_response({"error": "Zdjęcie jest puste lub większe niż 20 MB"}, 400)
-        content_type = self.headers.get("Content-Type", "image/jpeg").split(";", 1)[0]
+        content_type = self.headers.get("Content-Type", "image/jpeg").split(";", 1)[0].lower()
+        if content_type not in {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}:
+            return self.json_response({"error": "Dozwolone są zdjęcia JPEG, PNG, WebP oraz HEIC"}, 400)
         suffix = {"image/heic": ".heic", "image/heif": ".heic", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ".jpg")
         temp_path = None
         try:
-            ensure_ocr_binary()
+            image_data = self.rfile.read(length)
+            if not valid_image_bytes(image_data, content_type):
+                return self.json_response({"error": "Plik nie jest prawidłowym zdjęciem"}, 400)
             with tempfile.NamedTemporaryFile(dir=DATA_DIR, suffix=suffix, delete=False) as image_file:
-                image_file.write(self.rfile.read(length))
+                image_file.write(image_data)
                 temp_path = image_file.name
-            result = subprocess.run([str(OCR_BINARY), temp_path], capture_output=True, text=True, timeout=45)
-            if result.returncode:
-                raise RuntimeError(result.stderr.strip() or "Nie udało się rozpoznać dokumentu")
-            payload = json.loads(result.stdout)
-            parsed = parse_registration_document(payload.get("blocks", []))
+            parsed = parse_registration_document(recognize_document_blocks(temp_path))
             parsed["message"] = "Dokument rozpoznany. Sprawdź dane przed zapisaniem."
             return self.json_response(parsed)
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
@@ -1788,13 +1910,20 @@ class Handler(SimpleHTTPRequestHandler):
         return self.json_response({"error": "Nieznany endpoint"}, 404)
 
 
+class WorkshopServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 if __name__ == "__main__":
     init_db()
     port = int(os.environ.get("PORT", "8080"))
     host = os.environ.get("HOST", "127.0.0.1")
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = WorkshopServer((host, port), Handler)
     print(f"Auto Centrum Nova działa na http://{host}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nZatrzymano serwer")
+    finally:
+        server.server_close()

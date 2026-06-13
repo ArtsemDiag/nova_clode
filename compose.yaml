@@ -1,0 +1,77 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-server-v2}
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      DATA_DIR: /app/data
+      COOKIE_SECURE: "1"
+      TRUST_PROXY: "1"
+      OCR_ENGINE: tesseract
+      OCR_LANG: pol+eng
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      APP_VERSION: ${APP_VERSION:-server-v2}
+    volumes:
+      - nova_data:/app/data
+    networks:
+      - nova_internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - nova_internal
+
+  backup:
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-server-v2}
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    command: ["/app/ops/backup-loop.sh"]
+    environment:
+      DATA_DIR: /app/data
+      DB_PATH: /app/data/workshop.db
+      BACKUP_DIR: /backups
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+    volumes:
+      - nova_data:/app/data
+      - ${BACKUP_HOST_PATH:-./backups}:/backups
+    networks:
+      - nova_internal
+
+volumes:
+  nova_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  nova_internal:
+    driver: bridge

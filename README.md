@@ -1,6 +1,6 @@
 # Nova Workshop CRM
 
-Lokalna aplikacja do kompleksowego zarządzania warsztatem samochodowym, zbudowana na podstawie zakresu funkcjonalnego eSOWA.
+Aplikacja przeglądarkowa do kompleksowego zarządzania warsztatem samochodowym. Może działać lokalnie na macOS albo jako całodobowa wersja serwerowa dostępna przez HTTPS z komputerów i telefonów.
 
 ## Uruchomienie
 
@@ -11,6 +11,31 @@ python3 backend/server.py
 ```
 
 Następnie otwórz `http://127.0.0.1:8080`.
+
+## Wersja serwerowa
+
+Gotowa konfiguracja produkcyjna znajduje się w `compose.yaml` i obejmuje:
+
+- aplikację i API pod jednym adresem,
+- automatyczny HTTPS przez Caddy,
+- trwały wolumen bazy SQLite i zdjęć,
+- Tesseract OCR działający na serwerze Linux,
+- automatyczne kopie bazy i zdjęć,
+- endpoint monitoringu `GET /api/health`,
+- automatyczny restart usług po restarcie serwera.
+
+Pełna instrukcja wdrożenia, migracji danych i odtwarzania kopii: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+Minimalny start na serwerze z Dockerem:
+
+```bash
+sudo ./ops/prepare-server.sh
+nano .env
+docker compose up -d --build
+docker compose ps
+```
+
+Po ustawieniu DNS aplikacja będzie dostępna pod adresem z `APP_DOMAIN`, np. `https://nova.twojadomena.pl`, a API pod tym samym adresem w ścieżce `/api/`.
 
 ## Moduły
 
@@ -34,13 +59,13 @@ Następnie otwórz `http://127.0.0.1:8080`.
 
 Klienta wraz z pojazdem można dodać bezpośrednio podczas tworzenia nowego zlecenia. Po zapisaniu klient jest automatycznie wybierany w rozpoczętym formularzu.
 
-Skanowanie dokumentu korzysta z Apple Vision i działa lokalnie na macOS. Zdjęcie jest usuwane natychmiast po rozpoznaniu; przed zapisaniem użytkownik zawsze potwierdza odczytane dane.
+Skanowanie dokumentu korzysta lokalnie z Apple Vision na macOS, a w kontenerze Linux z Tesseract OCR. Zdjęcie jest usuwane natychmiast po rozpoznaniu; przed zapisaniem użytkownik zawsze potwierdza odczytane dane.
 
 Tryb kamery kontroluje jasność i ostrość kadru, wycina obszar ramki dokumentu oraz czeka, aż numer rejestracyjny, marka, model i VIN zostaną odczytane identycznie co najmniej trzy razy. Samochód można również dodać ręcznie z karty klienta lub bezpośrednio podczas tworzenia zlecenia.
 
-Dane są zapisywane w `data/workshop.db`. Pusta baza pozostaje pusta. Demonstracyjne dane można świadomie załadować, uruchamiając serwer z `LOAD_DEMO_DATA=1`.
+Dane lokalne są zapisywane w `data/workshop.db`. Na serwerze ścieżkę ustala `DATA_DIR`, domyślnie `/app/data` w trwałym wolumenie Docker. Pusta baza pozostaje pusta. Demonstracyjne dane można świadomie załadować, uruchamiając serwer z `LOAD_DEMO_DATA=1`.
 
-Zdjęcia zleceń są zapisywane w `data/order_photos`. Do pracy z telefonu aplikacja musi być udostępniona przez HTTPS; kamera mobilna może być blokowana na zwykłym HTTP. Serwer można wystawić za reverse proxy przez `HOST=0.0.0.0 PORT=8080 COOKIE_SECURE=1 python3 backend/server.py`. Przed publicznym wdrożeniem wymagane są HTTPS, kopie zapasowe bazy i katalogu zdjęć oraz ograniczenie dostępu do samego serwera. Moduł Apple Vision wymaga hosta macOS; na serwerze Linux należy zastąpić go wieloplatformowym lub zewnętrznym OCR.
+Zdjęcia zleceń są zapisywane w `data/order_photos` lokalnie albo w tym samym trwałym wolumenie na serwerze. Do pracy z telefonu aplikacja musi być udostępniona przez HTTPS; kamera mobilna jest zwykle blokowana na zwykłym HTTP.
 
 Przy pierwszym uruchomieniu tworzony jest administrator `admin` z losowym hasłem zapisanym w chronionym pliku `data/initial-admin.txt`. Po pierwszym logowaniu należy zmienić hasło w panelu Administracja. Własne hasło startowe można ustawić jednorazowo przez `INITIAL_ADMIN_PASSWORD`; musi mieć co najmniej 10 znaków, literę i cyfrę.
 
