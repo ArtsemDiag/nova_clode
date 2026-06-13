@@ -184,6 +184,8 @@ def main():
             "due_at": f"{today}T15:30",
         })
         check(status == 201 and order.get("id"), "doradca może utworzyć zlecenie")
+        status, open_count = advisor.request("/order-count")
+        check(status == 200 and open_count["unfinished"] >= 1, "menu pokazuje liczbę niezakończonych zleceń")
         status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"released_at": f"{today}T17:00", "items": [
             {"kind": "service", "name": "Diagnostyka", "quantity": 1, "unit_price": 100},
             {"kind": "part", "name": "Część testowa", "sku": marker, "quantity": 1, "unit_price": 25},
@@ -260,8 +262,11 @@ def main():
         employee_report = next(item for item in report["employees"] if item["employee_id"] == employee["id"])
         check(employee_report["labor_revenue"] >= 100 and employee_report["labor_units"] >= 1, "raport liczy wypracowaną wartość pracownika")
         check(employee_report["estimated_earnings"] >= 60, "raport oblicza wynagrodzenie według stawki i premii")
+        status, count_before_close = advisor.request("/order-count")
         status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"status": "Zakończone"})
         check(status == 200, "doradca może zamknąć zlecenie")
+        status, closed_count = advisor.request("/order-count")
+        check(status == 200 and closed_count["unfinished"] == count_before_close["unfinished"] - 1, "licznik maleje po zamknięciu zlecenia")
         status, worker_orders = worker.request("/orders")
         check(status == 200 and not worker_orders, "zamknięte zlecenie znika z konta pracownika")
         status, _ = advisor.request("/auth/logout", "POST", {})

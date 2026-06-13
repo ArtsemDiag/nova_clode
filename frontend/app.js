@@ -178,6 +178,14 @@ async function loadBootstrap() {
   state.calendarDate = state.bootstrap.today;
 }
 
+async function refreshOrderCount() {
+  const data = await api('/order-count');
+  const badge = document.querySelector('#nav-orders');
+  badge.textContent = data.unfinished;
+  badge.title = `${data.unfinished} niezakończonych zleceń`;
+  badge.setAttribute('aria-label', badge.title);
+}
+
 async function renderDashboard() {
   const data = await api('/dashboard');
   state.dashboard = data;
@@ -770,7 +778,7 @@ async function navigate(route = location.hash.slice(1) || 'dashboard') {
   document.querySelectorAll('[data-route]').forEach(x => x.classList.toggle('active', x.dataset.route === activeRoute));
   document.querySelector('#sidebar').classList.remove('open');
   setLoading();
-  try { await renderers[activeRoute](); if (activeRoute === 'orders' && detailId) await showOrder(detailId); } catch (error) { app.innerHTML = `<div class="empty-state"><strong>Nie udało się wczytać widoku</strong>${escapeHtml(error.message)}</div>`; }
+  try { await renderers[activeRoute](); if (activeRoute === 'orders' && detailId) await showOrder(detailId); await refreshOrderCount(); } catch (error) { app.innerHTML = `<div class="empty-state"><strong>Nie udało się wczytać widoku</strong>${escapeHtml(error.message)}</div>`; }
 }
 
 function orderForm(draft = {}, selectedClient = '') {

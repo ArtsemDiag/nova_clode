@@ -1053,7 +1053,7 @@ class Handler(SimpleHTTPRequestHandler):
             return user
         allowed = False
         operational_get = (
-            path in {"/api/bootstrap", "/api/orders", "/api/appointments", "/api/clients", "/api/inventory", "/api/search"}
+            path in {"/api/bootstrap", "/api/order-count", "/api/orders", "/api/appointments", "/api/clients", "/api/inventory", "/api/search"}
             or bool(re.fullmatch(r"/api/orders/\d+", path))
             or bool(re.fullmatch(r"/api/clients/\d+", path))
             or bool(re.fullmatch(r"/api/order-photos/\d+", path))
@@ -1500,6 +1500,16 @@ class Handler(SimpleHTTPRequestHandler):
                 recent = joined_orders(db, "WHERE substr(o.created_at,1,10) >= date('now','-14 day')")[:6]
                 statuses = rows(db, "SELECT status label, COUNT(*) value FROM orders GROUP BY status ORDER BY value DESC")
                 return self.json_response({"kpis": {"active": active, "ready": ready, "revenue": revenue, "overdue": overdue, "low_stock": low}, "appointments": appointments, "orders": recent, "statuses": statuses})
+            if path == "/api/order-count":
+                clauses = ["o.status NOT IN ('Zakończone','Anulowane')"]
+                params = []
+                if user["role"] == ROLE_WORKER:
+                    clauses.append(worker_order_filter("o"))
+                    params.extend(worker_order_params(user))
+                unfinished = db.execute(
+                    "SELECT COUNT(*) FROM orders o WHERE " + " AND ".join(clauses), params
+                ).fetchone()[0]
+                return self.json_response({"unfinished": unfinished})
             if path == "/api/orders":
                 q = query.get("q", [""])[0].strip()
                 status = query.get("status", [""])[0]
