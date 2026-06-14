@@ -395,6 +395,7 @@ tbody tr:hover { background: #fcfcfd; }
 .scan-spinner { width: 20px; height: 20px; flex: 0 0 auto; border: 2px solid #dfe3e8; border-top-color: var(--accent); border-radius: 50%; animation: spin .7s linear infinite; }
 .scanner-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .scanner-actions > div { display: flex; gap: 8px; }
+.scanner-actions button:disabled { cursor: not-allowed; opacity: .48; }
 .file-button { cursor: pointer; }
 .file-button input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .scan-result-form { display: grid; gap: 16px; }

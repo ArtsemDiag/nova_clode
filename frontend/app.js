@@ -1011,7 +1011,7 @@ async function openDocumentScanner(context = {}) {
       </div><div class="scanner-line"></div></div>
       <div class="scanner-status" id="scanner-status"><span class="scan-pulse"></span><div><strong>Uruchamiamy kamerę…</strong><small>Połóż dokument na płaskiej powierzchni i ustaw go w ramce.</small></div></div>
       <div class="scan-fields" id="scan-fields">${['A · Rejestracja','B · Rok','D.1 · Marka','D.3 · Model','E · VIN'].map(label => `<span>${label}<b>czekam</b></span>`).join('')}</div>
-      <div class="scanner-actions"><button type="button" class="secondary-button" ${context.newClientFromOrder ? 'data-back-to-new-client' : 'data-close-modal'}>Anuluj</button><button type="button" class="secondary-button" id="enable-document-camera">Zezwól na kamerę</button><label class="secondary-button file-button">Wybierz zdjęcie<input id="document-file" type="file" accept="image/*,.heic,.heif" capture="environment"></label><button type="button" class="primary-button" id="capture-document">Sprawdź teraz</button></div>
+      <div class="scanner-actions"><button type="button" class="secondary-button" ${context.newClientFromOrder ? 'data-back-to-new-client' : 'data-close-modal'}>Anuluj</button><button type="button" class="secondary-button" id="enable-document-camera">Zezwól na kamerę</button><label class="secondary-button file-button">Wybierz zdjęcie<input id="document-file" type="file" accept="image/*,.heic,.heif" capture="environment"></label><button type="button" class="secondary-button" id="capture-document">Sprawdź teraz</button><button type="button" class="primary-button" id="finish-document-scan" disabled>Zakończ i uzupełnij ręcznie</button></div>
     </div>` });
   await requestDocumentCamera();
 }
@@ -1046,9 +1046,9 @@ async function requestDocumentCamera() {
     const track = stream.getVideoTracks()[0];
     const capabilities = track.getCapabilities?.() || {};
     if (capabilities.focusMode?.includes('continuous')) await track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});
-    modalLayer.querySelector('#scanner-status').innerHTML = '<span class="scan-pulse ready"></span><div><strong>Kamera obserwuje dokument</strong><small>Trzymaj cały dowód nieruchomo w ramce. Skan zakończy się dopiero po stabilnym odczycie.</small></div>';
+    modalLayer.querySelector('#scanner-status').innerHTML = '<span class="scan-pulse ready"></span><div><strong>Kamera obserwuje dokument</strong><small>Rozpoznane pola są zapamiętywane. Możesz zakończyć skan i uzupełnić resztę ręcznie.</small></div>';
     if (permissionButton) { permissionButton.disabled = false; permissionButton.textContent = 'Uruchom kamerę ponownie'; }
-    state.scannerMonitor = { history: [], busy: false, attempts: 0, qualitySkips: 0, token: Date.now(), timer: null };
+    state.scannerMonitor = { history: [], locked: {}, bestData: null, previewUrl: '', busy: false, attempts: 0, qualitySkips: 0, token: Date.now(), timer: null };
     scheduleScannerCycle(700);
   } catch (error) {
     stage?.classList.add('camera-unavailable');
@@ -1068,7 +1068,7 @@ function documentFrame() {
   const canvas = document.createElement('canvas');
   const sx = video.videoWidth * .06, sy = video.videoHeight * .08;
   const sw = video.videoWidth * .88, sh = video.videoHeight * .84;
-  canvas.width = Math.min(2200, Math.round(sw)); canvas.height = Math.round(canvas.width * sh / sw);
+  canvas.width = Math.min(1500, Math.round(sw)); canvas.height = Math.round(canvas.width * sh / sw);
   canvas.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
@@ -1091,38 +1091,54 @@ function frameQuality(canvas) {
 
 function normalizedScanValue(value='') { return String(value).toUpperCase().replace(/[^A-Z0-9]/g,''); }
 
-function scanConsensus(history) {
+function scanConsensus(history, locked = {}) {
   const required = ['registration','make','model','vin'];
   const result = {};
   for (const field of required) {
+    if (locked[field]) { result[field] = {value:locked[field],count:2,locked:true}; continue; }
     const counts = new Map();
     history.forEach(scan => { const value=String(scan[field]||'').trim(); const key=normalizedScanValue(value); if(key) counts.set(key,{value,count:(counts.get(key)?.count||0)+1}); });
     const best = [...counts.values()].sort((a,b)=>b.count-a.count)[0];
     result[field] = best || {value:'',count:0};
   }
-  const validYears = history.map(scan => Number.parseInt(scan.year,10)).filter(year => Number.isInteger(year) && year >= 1886 && year <= new Date().getFullYear()+1);
-  const earliestYear = validYears.length ? Math.min(...validYears) : null;
-  result.year = earliestYear ? {value:String(earliestYear),count:validYears.filter(year=>year===earliestYear).length} : {value:'',count:0};
-  result.ready = [...required,'year'].every(field => result[field].count >= 3) && normalizedScanValue(result.vin.value).length === 17;
+  if (locked.year) result.year = {value:locked.year,count:2,locked:true};
+  else {
+    const validYears = history.map(scan => Number.parseInt(scan.year,10)).filter(year => Number.isInteger(year) && year >= 1886 && year <= new Date().getFullYear()+1);
+    const earliestYear = validYears.length ? Math.min(...validYears) : null;
+    result.year = earliestYear ? {value:String(earliestYear),count:validYears.filter(year=>year===earliestYear).length} : {value:'',count:0};
+  }
+  result.ready = [...required,'year'].every(field => result[field].count >= 2) && normalizedScanValue(result.vin.value).length === 17;
   return result;
+}
+
+function scanResultData(monitor, latest, consensus) {
+  const data = {...(monitor.bestData || {})};
+  Object.entries(latest).forEach(([field,value]) => { if (value !== '' && value !== null && value !== undefined) data[field] = value; });
+  ['registration','year','make','model','vin'].forEach(field => {
+    if (consensus[field]?.value) data[field] = consensus[field].value;
+  });
+  data.raw_text = monitor.history.map((scan,index)=>`--- Odczyt ${index+1} ---\n${scan.raw_text || ''}`).join('\n');
+  return data;
 }
 
 function renderScanProgress(consensus, attempts) {
   const values = [consensus.registration,consensus.year,consensus.make,consensus.model,consensus.vin];
   const fields = modalLayer.querySelectorAll('#scan-fields span');
-  fields.forEach((field,index)=>{const item=values[index];field.classList.toggle('found',item.count>0);field.classList.toggle('stable',item.count>=3);field.querySelector('b').textContent=item.value ? `${item.value} · ${Math.min(item.count,3)}/3` : 'czekam';});
+  fields.forEach((field,index)=>{const item=values[index];field.classList.toggle('found',item.count>0);field.classList.toggle('stable',item.count>=2);field.querySelector('b').textContent=item.value ? `${item.value} · ${Math.min(item.count,2)}/2` : 'czekam';});
   const fieldNames = ['registration','year','make','model','vin'];
   fieldNames.forEach(name => {
     const zone = modalLayer.querySelector(`[data-scan-zone="${name}"]`);
     const item = consensus[name];
     if (!zone || !item) return;
-    zone.classList.toggle('partial', item.count > 0 && item.count < 3);
-    zone.classList.toggle('stable', item.count >= 3);
+    zone.classList.toggle('partial', item.count > 0 && item.count < 2);
+    zone.classList.toggle('stable', item.count >= 2);
     zone.querySelector('b')?.remove();
     if (item.value) zone.insertAdjacentHTML('beforeend', `<b>${escapeHtml(item.value)}</b>`);
   });
+  const finishButton = modalLayer.querySelector('#finish-document-scan');
+  if (finishButton) finishButton.disabled = !values.some(item => item.value);
   const status = modalLayer.querySelector('#scanner-status');
-  if (status) status.innerHTML = `<span class="scan-spinner"></span><div><strong>Analiza klatki ${attempts}</strong><small>${consensus.ready ? 'Dane są stabilne. Kończymy skanowanie…' : 'Czerwone pola czekają, żółte są częściowe, zielone zostały potwierdzone.'}</small></div>`;
+  if (status) status.innerHTML = `<span class="scan-spinner"></span><div><strong>Odczyt ${attempts}: zapisano znalezione dane</strong><small>${consensus.ready ? 'Wszystkie pola są potwierdzone. Kończymy skanowanie…' : 'Zielone pola są już zablokowane. Możesz zakończyć teraz i uzupełnić czerwone pola ręcznie.'}</small></div>`;
 }
 
 async function scanCameraCycle(force = false) {
@@ -1138,16 +1154,21 @@ async function scanCameraCycle(force = false) {
     if(status) status.innerHTML='<span class="scan-spinner"></span><div><strong>Sprawdzamy dokument mimo słabszego kadru…</strong><small>Próbny odczyt pomoże ustalić położenie pól.</small></div>';
   }
   monitor.busy = true; const token = monitor.token;
-  const blob = await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.94));
+  const blob = await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.88));
   try {
     const data = await scanDocumentBlob(blob); if (!state.scannerMonitor || token !== state.scannerMonitor.token) return;
-    monitor.attempts += 1; monitor.history.push(data); monitor.history = monitor.history.slice(-10);
-    const consensus = scanConsensus(monitor.history); renderScanProgress(consensus,monitor.attempts);
+    monitor.attempts += 1; monitor.history.push(data); monitor.history = monitor.history.slice(-8);
+    let consensus = scanConsensus(monitor.history, monitor.locked);
+    ['registration','year','make','model','vin'].forEach(field => { if (!monitor.locked[field] && consensus[field]?.count >= 2) monitor.locked[field] = consensus[field].value; });
+    consensus = scanConsensus(monitor.history, monitor.locked);
+    monitor.bestData = scanResultData(monitor,data,consensus);
+    monitor.previewUrl = canvas.toDataURL('image/jpeg',.78);
+    renderScanProgress(consensus,monitor.attempts);
     if (consensus.ready) {
-      const stable = {...data}; Object.keys(consensus).forEach(key=>{if(key!=='ready'&&consensus[key].value)stable[key]=consensus[key].value;});
-      stable.raw_text = monitor.history.map((scan,index)=>`--- Odczyt ${index+1} ---\n${scan.raw_text}`).join('\n');
+      const stable = monitor.bestData;
+      const previewUrl = monitor.previewUrl;
       stopDocumentScanner(); if(state.scannerStream)state.scannerStream.getTracks().forEach(track=>track.stop());state.scannerStream=null;
-      return showScanResult(stable,canvas.toDataURL('image/jpeg',.78));
+      return showScanResult(stable,previewUrl);
     }
   } catch (error) {
     const status=modalLayer.querySelector('#scanner-status'); if(status)status.innerHTML=`<span class="scan-pulse error"></span><div><strong>Niepełny odczyt</strong><small>${escapeHtml(error.message)}. Kamera spróbuje ponownie.</small></div>`;
@@ -1159,6 +1180,17 @@ async function scanCameraCycle(force = false) {
 async function captureDocumentFrame() {
   if (!state.scannerMonitor) return toast('Kamera nie jest jeszcze gotowa');
   await scanCameraCycle(true);
+}
+
+function finishDocumentScan() {
+  const monitor = state.scannerMonitor;
+  if (!monitor?.bestData) return toast('Skaner nie rozpoznał jeszcze żadnych danych');
+  const data = monitor.bestData;
+  const previewUrl = monitor.previewUrl;
+  stopDocumentScanner();
+  if (state.scannerStream) state.scannerStream.getTracks().forEach(track => track.stop());
+  state.scannerStream = null;
+  showScanResult(data, previewUrl);
 }
 
 async function processDocumentImage(blob, previewUrl = '') {
@@ -1303,6 +1335,7 @@ document.addEventListener('click', async event => {
   const addVehicleClient = event.target.closest('[data-add-vehicle-client]'); if (addVehicleClient) return openModal({title:'Dodaj samochód',eyebrow:'Karta pojazdu',content:vehicleForm(addVehicleClient.dataset.addVehicleClient)});
   if (event.target.closest('#enable-document-camera')) return requestDocumentCamera();
   if (event.target.closest('#capture-document')) return captureDocumentFrame();
+  if (event.target.closest('#finish-document-scan')) return finishDocumentScan();
   if (event.target.closest('[data-rescan-document]')) return openDocumentScanner(state.scanContext || {});
   const client = event.target.closest('[data-client-id]'); if (client) showClient(client.dataset.clientId);
   const status = event.target.closest('[data-order-status]'); if (status) showStatusMenu(status.dataset.orderStatus);
