@@ -1563,10 +1563,15 @@ class Handler(SimpleHTTPRequestHandler):
                     """, worker_order_params(user))
                     return self.json_response(result)
                 result = rows(db, """
-                    SELECT c.*, COUNT(DISTINCT v.id) vehicle_count, COUNT(DISTINCT o.id) order_count,
-                           COALESCE(SUM(i.net * (1+i.vat/100)),0) lifetime_value
-                    FROM clients c LEFT JOIN vehicles v ON v.client_id=c.id LEFT JOIN orders o ON o.client_id=c.id
-                    LEFT JOIN invoices i ON i.client_id=c.id GROUP BY c.id ORDER BY c.name
+                    SELECT c.*,
+                           (SELECT COUNT(*) FROM vehicles v WHERE v.client_id=c.id) vehicle_count,
+                           (SELECT COUNT(*) FROM orders o WHERE o.client_id=c.id) order_count,
+                           COALESCE((
+                               SELECT SUM(o.labor_net + o.parts_net)
+                               FROM orders o
+                               WHERE o.client_id=c.id AND o.status='Zakończone'
+                           ),0) lifetime_value
+                    FROM clients c ORDER BY c.name
                 """)
                 return self.json_response(result)
             if path.startswith("/api/clients/"):
@@ -2065,6 +2070,9 @@ class Handler(SimpleHTTPRequestHandler):
                     current_status = db.execute(order_sql, order_params).fetchone()
                     if not current_status:
                         raise ValueError("Nie znaleziono zlecenia")
+                    if (user["role"] != ROLE_ADMIN and current_status["status"] == "Zakończone"
+                            and "status" in data and data["status"] != "Zakończone"):
+                        raise ValueError("Tylko administrator może ponownie otworzyć zakończone zlecenie")
                     allowed = {"status"} if user["role"] == ROLE_WORKER else {
                             "client_id", "vehicle_id", "employee_id", "title", "description", "status", "priority", "due_at",
                             "intake_mileage", "fuel_level", "keys_count", "documents", "vehicle_condition", "customer_request",

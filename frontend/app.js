@@ -248,7 +248,7 @@ function ordersTable(items, editable = true) {
       <td class="mono">${x.due_at ? `${shortDate(x.due_at)} · ${dayTime(x.due_at)}` : 'Bez terminu'}</td>
       <td><span class="employee"><i class="employee-dot" style="background:${x.employee_color || '#c9ced6'}"></i>${escapeHtml(x.employee_name || 'Nieprzypisane')}</span></td>
       <td>${statusBadge(x.status)}</td>${showAmounts ? `<td class="amount mono">${money(x.net_total)}</td>` : ''}
-      ${editable ? `<td><div class="row-actions"><button class="small-button" data-order-status="${x.id}" title="Zmień status">•••</button></div></td>` : ''}
+      ${editable ? `<td><div class="row-actions">${x.status === 'Zakończone' && state.auth?.role !== 'admin' ? '' : `<button class="small-button" data-order-status="${x.id}" title="Zmień status">•••</button>`}</div></td>` : ''}
     </tr>`).join('')}</tbody></table>`;
 }
 
@@ -277,7 +277,7 @@ async function renderClients() {
 
 const clientCard = c => `<article class="client-card" data-client-id="${c.id}" data-search="${escapeHtml(`${c.name} ${c.phone} ${c.company}`.toLowerCase())}">
   <div class="client-card-head"><div style="display:flex;align-items:center;gap:10px"><span class="client-avatar">${initials(c.name)}</span><div><h3>${escapeHtml(c.name)}</h3><p>${escapeHtml(c.company || c.email || 'Klient indywidualny')}</p></div></div><span>›</span></div>
-  <div class="client-stats"><span>Pojazdy<strong>${c.vehicle_count}</strong></span><span>Zlecenia<strong>${c.order_count}</strong></span>${state.auth?.role === 'worker' ? '' : `<span>Obrót<strong>${money(c.lifetime_value)}</strong></span>`}</div></article>`;
+  <div class="client-stats"><span>Pojazdy<strong>${c.vehicle_count}</strong></span><span>Zlecenia<strong>${c.order_count}</strong></span>${state.auth?.role === 'worker' ? '' : `<span>Obrót zakończony<strong>${money(c.lifetime_value)}</strong></span>`}</div></article>`;
 
 function plannerEmployees(items) {
   const employees = [...state.bootstrap.employees];
@@ -936,13 +936,14 @@ async function showOrder(id) {
     return;
   }
   const employees = state.bootstrap.employees.map(e => `<option value="${e.id}" ${String(e.id) === String(order.employee_id) ? 'selected' : ''}>${escapeHtml(e.name)}</option>`).join('');
+  const completedStatusLocked = order.status === 'Zakończone' && state.auth?.role !== 'admin';
   openModal({ eyebrow: order.number, title: `${order.registration} · ${order.title}`, className: 'order-modal', content: `
     <form id="order-detail-form" data-id="${order.id}">
       <div class="order-toolbar"><div>${statusBadge(order.status)} <span class="order-client-line">${escapeHtml(order.client_name)} · ${escapeHtml(order.client_phone)}</span></div><div><button type="button" class="secondary-button" data-print-form="intake">Drukuj przyjęcie</button><button type="button" class="secondary-button" data-print-form="release">Drukuj wydanie</button></div></div>
       <section class="order-section"><div class="section-title"><span>1</span><div><h3>Dane zlecenia i przyjęcia</h3><p>Podstawowe ustalenia z klientem i stan pojazdu.</p></div></div>
         <div class="form-grid">
           <div class="field full"><label>Zakres zlecenia *</label><input name="title" value="${escapeHtml(order.title)}" required></div>
-          <div class="field"><label>Status</label><select name="status">${optionList(['Nowe','Diagnostyka','W realizacji','Oczekuje na części','Gotowe do odbioru','Zakończone','Anulowane'], order.status)}</select></div>
+          <div class="field"><label>Status</label><select name="status" ${completedStatusLocked ? 'disabled' : ''}>${optionList(['Nowe','Diagnostyka','W realizacji','Oczekuje na części','Gotowe do odbioru','Zakończone','Anulowane'], order.status)}</select>${completedStatusLocked ? '<small>Tylko administrator może ponownie otworzyć zakończone zlecenie.</small>' : ''}</div>
           <div class="field"><label>Priorytet</label><select name="priority">${optionList(['Normalny','Wysoki','Pilny'], order.priority)}</select></div>
           <div class="field"><label>Pracownik</label><select name="employee_id"><option value="">Nieprzypisany</option>${employees}</select></div>
           <div class="field"><label>Planowane zakończenie</label><input name="due_at" type="datetime-local" value="${escapeHtml((order.due_at || '').slice(0,16))}"></div>
