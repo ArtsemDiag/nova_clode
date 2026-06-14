@@ -798,7 +798,25 @@ function orderForm(draft = {}, selectedClient = '') {
   </form>`;
 }
 
-function clientForm(fromOrder = false) { const required = fromOrder ? 'required' : ''; return `<form class="form-grid" id="${fromOrder ? 'client-form-order' : 'client-form'}"><div class="field"><label>Imię i nazwisko / firma *</label><input name="name" required></div><div class="field"><label>Telefon</label><input name="phone" type="tel" placeholder="+48 000 000 000"></div><div class="field"><label>E-mail</label><input name="email" type="email"></div><div class="field"><label>NIP</label><input name="nip"></div><div class="field full"><label>Nazwa firmy</label><input name="company"></div><div class="field"><label>Numer rejestracyjny ${fromOrder ? '*' : ''}</label><input name="registration" ${required} style="text-transform:uppercase"></div><div class="field"><label>Marka ${fromOrder ? '*' : ''}</label><input name="make" ${required}></div><div class="field"><label>Model ${fromOrder ? '*' : ''}</label><input name="model" ${required}></div><div class="field"><label>Rok produkcji</label><input name="year" type="number" min="1950" max="2030"></div><div class="field"><label>Przebieg</label><input name="mileage" type="number" min="0"></div><div class="field full"><label>VIN</label><input name="vin" maxlength="17"></div><div class="form-actions"><button type="button" class="secondary-button" ${fromOrder ? 'data-back-to-order' : 'data-close-modal'}>Anuluj</button><button class="primary-button">Dodaj klienta</button></div></form>`; }
+function clientForm(fromOrder = false, draft = {}) {
+  const required = fromOrder ? 'required' : '';
+  const value = name => escapeHtml(draft[name] || '');
+  return `<form class="form-grid" id="${fromOrder ? 'client-form-order' : 'client-form'}">
+    <div class="field"><label>Imię i nazwisko / firma *</label><input name="name" required value="${value('name')}"></div>
+    <div class="field"><label>Telefon</label><input name="phone" type="tel" value="${value('phone')}" placeholder="+48 000 000 000"></div>
+    <div class="field"><label>E-mail</label><input name="email" type="email" value="${value('email')}"></div>
+    <div class="field"><label>NIP</label><input name="nip" value="${value('nip')}"></div>
+    <div class="field full"><label>Nazwa firmy</label><input name="company" value="${value('company')}"></div>
+    <div class="field"><label>Numer rejestracyjny ${fromOrder ? '*' : ''}</label><input name="registration" ${required} value="${value('registration')}" style="text-transform:uppercase"></div>
+    <div class="field"><label>Marka ${fromOrder ? '*' : ''}</label><input name="make" ${required} value="${value('make')}"></div>
+    <div class="field"><label>Model ${fromOrder ? '*' : ''}</label><input name="model" ${required} value="${value('model')}"></div>
+    <div class="field"><label>Rok produkcji</label><input name="year" type="number" min="1950" max="2030" value="${value('year')}"></div>
+    <div class="field"><label>Pojemność silnika (cm³)</label><input name="engine_capacity" type="number" min="0" value="${value('engine_capacity')}"></div>
+    <div class="field"><label>Przebieg</label><input name="mileage" type="number" min="0" value="${value('mileage')}"></div>
+    <div class="field full"><label>VIN</label><input name="vin" maxlength="17" value="${value('vin')}" style="text-transform:uppercase"></div>
+    <div class="form-actions">${fromOrder ? '<button type="button" class="secondary-button" data-scan-new-client>⌗ Skanuj dowód</button>' : ''}<button type="button" class="secondary-button" ${fromOrder ? 'data-back-to-order' : 'data-close-modal'}>Anuluj</button><button class="primary-button">Dodaj klienta</button></div>
+  </form>`;
+}
 
 function vehicleForm(clientId, fromOrder = false) {
   return `<form class="form-grid" id="vehicle-form" data-from-order="${fromOrder ? '1' : '0'}">
@@ -993,7 +1011,7 @@ async function openDocumentScanner(context = {}) {
       </div><div class="scanner-line"></div></div>
       <div class="scanner-status" id="scanner-status"><span class="scan-pulse"></span><div><strong>Uruchamiamy kamerę…</strong><small>Połóż dokument na płaskiej powierzchni i ustaw go w ramce.</small></div></div>
       <div class="scan-fields" id="scan-fields">${['A · Rejestracja','B · Rok','D.1 · Marka','D.3 · Model','E · VIN'].map(label => `<span>${label}<b>czekam</b></span>`).join('')}</div>
-      <div class="scanner-actions"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button type="button" class="secondary-button" id="enable-document-camera">Zezwól na kamerę</button><label class="secondary-button file-button">Wybierz zdjęcie<input id="document-file" type="file" accept="image/*,.heic,.heif" capture="environment"></label><button type="button" class="primary-button" id="capture-document">Sprawdź teraz</button></div>
+      <div class="scanner-actions"><button type="button" class="secondary-button" ${context.newClientFromOrder ? 'data-back-to-new-client' : 'data-close-modal'}>Anuluj</button><button type="button" class="secondary-button" id="enable-document-camera">Zezwól na kamerę</button><label class="secondary-button file-button">Wybierz zdjęcie<input id="document-file" type="file" accept="image/*,.heic,.heif" capture="environment"></label><button type="button" class="primary-button" id="capture-document">Sprawdź teraz</button></div>
     </div>` });
   await requestDocumentCamera();
 }
@@ -1161,6 +1179,17 @@ async function processDocumentImage(blob, previewUrl = '') {
 }
 
 function showScanResult(data, previewUrl) {
+  if (state.scanContext?.newClientFromOrder) {
+    const draft = {
+      ...(state.scanContext.clientDraft || {}),
+      registration: data.registration || '', make: data.make || '', model: data.model || '',
+      vin: data.vin || '', year: data.year || '', engine_capacity: data.engine_capacity || '',
+    };
+    state.scanContext = null;
+    openModal({title:'Dodaj klienta i pojazd',eyebrow:'Dane pojazdu ze skanu',content:clientForm(true, draft)});
+    toast('Dane pojazdu zostały uzupełnione ze skanu');
+    return;
+  }
   const selectedClient = state.scanContext?.clientId || state.orderDraft?.client_id || state.bootstrap.clients[0]?.id;
   modalLayer.querySelector('.scanner-content').innerHTML = `<form id="scan-result-form" class="scan-result-form">
     <div class="scan-preview"><img src="${previewUrl}" alt="Skan dowodu rejestracyjnego"><div><span class="status ${data.vin && data.registration ? 'green' : 'yellow'}">${data.vin && data.registration ? 'Dane rozpoznane' : 'Wymaga uzupełnienia'}</span><p>Sprawdź każdą wartość. OCR może pomylić podobne znaki, szczególnie 0/O i 1/I.</p></div></div>
@@ -1245,6 +1274,18 @@ document.addEventListener('click', async event => {
     state.orderDraft = Object.fromEntries(new FormData(document.querySelector('#order-form')));
     openModal({title:'Dodaj klienta i pojazd',eyebrow:'Bez opuszczania zlecenia',content:clientForm(true)});
     return;
+  }
+  const scanNewClient = event.target.closest('[data-scan-new-client]');
+  if (scanNewClient) {
+    const clientDraft = Object.fromEntries(new FormData(document.querySelector('#client-form-order')));
+    openDocumentScanner({newClientFromOrder:true, clientDraft});
+    return;
+  }
+  const backToNewClient = event.target.closest('[data-back-to-new-client]');
+  if (backToNewClient) {
+    const draft = state.scanContext?.clientDraft || {};
+    state.scanContext = null;
+    return openModal({title:'Dodaj klienta i pojazd',eyebrow:'Bez opuszczania zlecenia',content:clientForm(true, draft)});
   }
   const addVehicleFromOrder = event.target.closest('[data-add-vehicle-from-order]');
   if (addVehicleFromOrder) {

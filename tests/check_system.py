@@ -175,9 +175,11 @@ def main():
 
         status, client = advisor.request("/clients", "POST", {
             "name": marker, "phone": "+48 500 000 000", "registration": marker[-8:], "make": "Test", "model": "Auto",
-            "vin": "TESTVIN00000000001",
+            "vin": "TESTVIN00000000001", "engine_capacity": 1968,
         })
         check(status == 201 and client.get("vehicle_id"), "doradca może dodać klienta z pojazdem")
+        status, client_detail = advisor.request(f"/clients/{client['id']}")
+        check(status == 200 and client_detail["vehicles"][0]["engine_capacity"] == 1968, "skanowana pojemność silnika zapisuje się z nowym klientem")
         today = date.today().isoformat()
         status, order = advisor.request("/orders", "POST", {
             "client_id": client["id"], "vehicle_id": client["vehicle_id"], "employee_id": employee["id"], "title": "Test uprawnień",

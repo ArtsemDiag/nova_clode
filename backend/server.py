@@ -1783,8 +1783,9 @@ class Handler(SimpleHTTPRequestHandler):
                     client_id = cur.lastrowid
                     vehicle_id = None
                     if registration:
-                        vehicle = db.execute("INSERT INTO vehicles(client_id,registration,make,model,year,vin,mileage) VALUES(?,?,?,?,?,?,?)", (
-                            client_id, registration, data.get("make", "Inny"), data.get("model", ""), data.get("year") or None, vin, data.get("mileage") or 0
+                        vehicle = db.execute("INSERT INTO vehicles(client_id,registration,make,model,year,vin,engine_capacity,mileage) VALUES(?,?,?,?,?,?,?,?)", (
+                            client_id, registration, data.get("make", "Inny"), data.get("model", ""), data.get("year") or None,
+                            vin, int(data.get("engine_capacity") or 0) or None, int(data.get("mileage") or 0)
                         ))
                         vehicle_id = vehicle.lastrowid
                     return self.commit_response(db, {"id": client_id, "vehicle_id": vehicle_id, "message": "Klient został dodany"}, 201)
