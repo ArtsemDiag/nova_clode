@@ -34,6 +34,8 @@ OCR_ENGINE = os.environ.get("OCR_ENGINE", "auto").strip().lower()
 OCR_LANG = os.environ.get("OCR_LANG", "pol+eng").strip() or "pol+eng"
 MAX_ORDER_PHOTOS = 10
 MAX_PHOTO_SIZE = 15 * 1024 * 1024
+MAX_JSON_BODY = 4 * 1024 * 1024
+MAX_TEXT_FIELD = 300
 SESSION_COOKIE = "nova_session"
 SESSION_HOURS = 12
 PASSWORD_ITERATIONS = 310_000
@@ -1022,7 +1024,8 @@ def joined_orders(db, where="", params=()):
         JOIN clients c ON c.id=o.client_id
         JOIN vehicles v ON v.id=o.vehicle_id
         LEFT JOIN employees e ON e.id=o.employee_id
-        {where} ORDER BY CASE o.status WHEN 'Pilne' THEN 0 ELSE 1 END, o.due_at, o.id DESC
+        {where} ORDER BY CASE o.priority WHEN 'Pilny' THEN 0 WHEN 'Wysoki' THEN 1 ELSE 2 END,
+                 o.due_at IS NULL, o.due_at, o.id DESC
     """, params)
 
 
@@ -1313,6 +1316,22 @@ class Handler(SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(length) or b"{}")
 
+    def reject_large_body(self):
+        # Odczytujemy treść w kawałkach (stały narzut pamięci) tylko po to, aby klient
+        # mógł odebrać odpowiedź 413, po czym zamykamy połączenie. Nie parsujemy JSON-a,
+        # więc ogromny payload nie obciąża pamięci ani CPU.
+        self.close_connection = True
+        try:
+            remaining = min(int(self.headers.get("Content-Length", 0) or 0), 64 * 1024 * 1024)
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+        return self.json_response({"error": "Treść żądania jest zbyt duża"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+
     def require_hermes_token(self):
         supplied = self.headers.get("Authorization", "")
         expected = f"Bearer {HERMES_INTEGRATION_TOKEN}" if HERMES_INTEGRATION_TOKEN else ""
@@ -1393,6 +1412,9 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
+            raw_upload = parsed.path == "/api/scan/document" or bool(re.fullmatch(r"/api/orders/\d+/photos", parsed.path))
+            if not raw_upload and int(self.headers.get("Content-Length", 0) or 0) > MAX_JSON_BODY:
+                return self.reject_large_body()
             if parsed.path == "/api/auth/login":
                 return self.login(self.body())
             if parsed.path == "/api/integrations/hermes/notifications/ack":
@@ -1582,6 +1604,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_PATCH(self):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
+            if int(self.headers.get("Content-Length", 0) or 0) > MAX_JSON_BODY:
+                return self.reject_large_body()
             if not self.require_access(parsed.path, "PATCH"):
                 return
             return self.api_patch(parsed.path, self.body())
@@ -1755,7 +1779,10 @@ class Handler(SimpleHTTPRequestHandler):
                             item.pop(key, None)
                 return self.json_response(result)
             if path.startswith("/api/orders/"):
-                order_id = int(path.rsplit("/", 1)[1])
+                tail = path.rsplit("/", 1)[1]
+                if not tail.isdigit():
+                    return self.json_response({"error": "Nie znaleziono zlecenia"}, 404)
+                order_id = int(tail)
                 purge_expired_order_photos(db)
                 clauses = ["o.id=?"]
                 params = [order_id]
@@ -1799,7 +1826,10 @@ class Handler(SimpleHTTPRequestHandler):
                 """)
                 return self.json_response(result)
             if path.startswith("/api/clients/"):
-                client_id = int(path.rsplit("/", 1)[1])
+                tail = path.rsplit("/", 1)[1]
+                if not tail.isdigit():
+                    return self.json_response({"error": "Nie znaleziono klienta"}, 404)
+                client_id = int(tail)
                 if user["role"] == ROLE_WORKER:
                     active_filter = worker_order_filter("o")
                     client = dict(db.execute(f"""SELECT DISTINCT c.id,c.name,c.phone,c.email,c.company
@@ -1861,7 +1891,10 @@ class Handler(SimpleHTTPRequestHandler):
                     ORDER BY issued_at DESC, i.id DESC
                 """))
             if path.startswith("/api/invoices/"):
-                invoice_id = int(path.rsplit("/", 1)[1])
+                tail = path.rsplit("/", 1)[1]
+                if not tail.isdigit():
+                    return self.json_response({"error": "Nie znaleziono dokumentu"}, 404)
+                invoice_id = int(tail)
                 result = rows(db, """
                     SELECT i.*,c.name client_name,c.company client_company,c.nip client_nip,c.phone client_phone,c.email client_email,
                            o.number order_number,o.title order_title,ROUND(i.net*(1+i.vat/100),2) gross
@@ -1873,7 +1906,10 @@ class Handler(SimpleHTTPRequestHandler):
                     COALESCE(SUM(pi.quantity),0) item_quantity FROM purchases p
                     LEFT JOIN purchase_items pi ON pi.purchase_id=p.id GROUP BY p.id ORDER BY issued_at DESC,p.id DESC"""))
             if path.startswith("/api/purchases/"):
-                purchase_id = int(path.rsplit("/", 1)[1])
+                tail = path.rsplit("/", 1)[1]
+                if not tail.isdigit():
+                    return self.json_response({"error": "Nie znaleziono zakupu"}, 404)
+                purchase_id = int(tail)
                 purchase = db.execute("SELECT *,ROUND(net*(1+vat/100),2) gross FROM purchases WHERE id=?", (purchase_id,)).fetchone()
                 if not purchase:
                     return self.json_response({"error": "Nie znaleziono zakupu"}, 404)
@@ -1888,9 +1924,13 @@ class Handler(SimpleHTTPRequestHandler):
                     FROM invoices GROUP BY month ORDER BY month
                 """)
                 profitability = rows(db, """
-                    SELECT o.number, o.title, c.name client_name, o.labor_net+o.parts_net revenue,
-                           ROUND(o.parts_net*.64 + o.labor_net*.42,2) cost,
-                           ROUND((o.labor_net+o.parts_net)-(o.parts_net*.64+o.labor_net*.42),2) margin
+                    SELECT o.number, o.title, c.name client_name,
+                           ROUND(o.labor_net + o.parts_net, 2) revenue,
+                           ROUND(COALESCE((SELECT SUM(oi.quantity * oi.purchase_price) FROM order_items oi
+                                           WHERE oi.order_id = o.id AND oi.kind = 'part'), 0), 2) cost,
+                           ROUND((o.labor_net + o.parts_net)
+                                 - COALESCE((SELECT SUM(oi.quantity * oi.purchase_price) FROM order_items oi
+                                             WHERE oi.order_id = o.id AND oi.kind = 'part'), 0), 2) margin
                     FROM orders o JOIN clients c ON c.id=o.client_id ORDER BY margin DESC LIMIT 8
                 """)
                 return self.json_response({"sales": sales, "profitability": profitability})
@@ -1964,16 +2004,22 @@ class Handler(SimpleHTTPRequestHandler):
                     name = re.sub(r"\s+", " ", str(data["name"]).strip())
                     if not name:
                         raise ValueError("Nazwa klienta jest wymagana")
+                    if len(name) > MAX_TEXT_FIELD:
+                        raise ValueError("Nazwa klienta jest zbyt długa")
                     nip = normalized_nip(data.get("nip"))
-                    company = re.sub(r"\s+", " ", str(data.get("company", "")).strip())
+                    company = re.sub(r"\s+", " ", str(data.get("company", "")).strip())[:MAX_TEXT_FIELD]
+                    # Imię i nazwa firmy mogą się powtarzać (np. dwóch klientów o tym samym nazwisku),
+                    # dlatego są to ostrzeżenia możliwe do pominięcia. NIP, rejestracja i VIN pozostają unikalne.
+                    allow_duplicate = data.get("allow_duplicate") in (True, 1, "1", "true", "on")
                     clients = db.execute("SELECT id,name,company,nip FROM clients").fetchall()
-                    same_name = next((item for item in clients if normalized_person_name(item["name"]) == normalized_person_name(name)), None)
-                    if same_name:
-                        raise DataConflict(
-                            f"Klient „{same_name['name']}” już istnieje w bazie.",
-                            "DUPLICATE_CLIENT_NAME",
-                            {"client_id": same_name["id"], "client_name": same_name["name"]},
-                        )
+                    if not allow_duplicate:
+                        same_name = next((item for item in clients if normalized_person_name(item["name"]) == normalized_person_name(name)), None)
+                        if same_name:
+                            raise DataConflict(
+                                f"Klient „{same_name['name']}” już istnieje w bazie.",
+                                "DUPLICATE_CLIENT_NAME",
+                                {"client_id": same_name["id"], "client_name": same_name["name"]},
+                            )
                     if nip:
                         same_nip = next((item for item in clients if normalized_nip(item["nip"]) == nip), None)
                         if same_nip:
@@ -1982,7 +2028,7 @@ class Handler(SimpleHTTPRequestHandler):
                                 "DUPLICATE_NIP",
                                 {"client_id": same_nip["id"], "client_name": same_nip["name"], "nip": nip},
                             )
-                    if company:
+                    if company and not allow_duplicate:
                         same_company = next((item for item in clients if item["company"] and normalized_company_name(item["company"]) == normalized_company_name(company)), None)
                         if same_company:
                             raise DataConflict(
@@ -2050,19 +2096,33 @@ class Handler(SimpleHTTPRequestHandler):
                     ))
                     return self.commit_response(db, {"id": vehicle.lastrowid, "message": "Pojazd został dodany"}, 201)
                 if path == "/api/orders":
+                    title = re.sub(r"\s+", " ", str(data.get("title") or "").strip())
+                    if not title:
+                        raise ValueError("Zakres prac jest wymagany")
+                    if len(title) > MAX_TEXT_FIELD:
+                        raise ValueError("Zakres prac jest zbyt długi")
                     created_at = local_now().isoformat(timespec="seconds")
                     local_day = created_at[:10]
-                    count = db.execute("SELECT COUNT(*) FROM orders WHERE substr(created_at,1,10)=?", (local_day,)).fetchone()[0] + 1
-                    number = f"ZL/{date.fromisoformat(local_day).strftime('%Y/%m%d')}/{count:02d}"
                     vehicle = db.execute("SELECT mileage FROM vehicles WHERE id=? AND client_id=?", (data["vehicle_id"], data["client_id"])).fetchone()
                     if not vehicle:
                         raise ValueError("Wybrany pojazd nie należy do klienta")
-                    cur = db.execute("""INSERT INTO orders(number,client_id,vehicle_id,employee_id,title,description,status,priority,due_at,labor_net,parts_net,intake_mileage,customer_request,created_at,updated_at)
-                                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
-                        number, data["client_id"], data["vehicle_id"], data.get("employee_id") or None, data["title"], data.get("description", ""),
-                        data.get("status", "Nowe"), data.get("priority", "Normalny"), data.get("due_at") or None, float(data.get("labor_net") or 0),
-                        float(data.get("parts_net") or 0), int(data.get("intake_mileage") or vehicle[0] or 0), data.get("description", ""), created_at, created_at
-                    ))
+                    cur = None
+                    # Numer zlecenia liczony jest z bieżącego stanu; przy równoległym
+                    # utworzeniu dwóch zleceń tego samego dnia ponawiamy próbę z kolejnym numerem.
+                    for attempt in range(6):
+                        count = db.execute("SELECT COUNT(*) FROM orders WHERE substr(created_at,1,10)=?", (local_day,)).fetchone()[0] + 1
+                        number = f"ZL/{date.fromisoformat(local_day).strftime('%Y/%m%d')}/{count:02d}"
+                        try:
+                            cur = db.execute("""INSERT INTO orders(number,client_id,vehicle_id,employee_id,title,description,status,priority,due_at,labor_net,parts_net,intake_mileage,customer_request,created_at,updated_at)
+                                               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                                number, data["client_id"], data["vehicle_id"], data.get("employee_id") or None, title, data.get("description", ""),
+                                data.get("status", "Nowe"), data.get("priority", "Normalny"), data.get("due_at") or None, float(data.get("labor_net") or 0),
+                                float(data.get("parts_net") or 0), int(data.get("intake_mileage") or vehicle[0] or 0), data.get("description", ""), created_at, created_at
+                            ))
+                            break
+                        except sqlite3.IntegrityError:
+                            if attempt == 5:
+                                raise
                     return self.commit_response(db, {"id": cur.lastrowid, "number": number, "message": "Zlecenie utworzone"}, 201)
                 if path == "/api/appointments":
                     cur = db.execute("""INSERT INTO appointments(client_id,vehicle_id,employee_id,title,starts_at,ends_at,status,notes)
@@ -2132,7 +2192,7 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.commit_response(db, result, 201)
                 if path == "/api/messages":
                     cur = db.execute("INSERT INTO messages(client_id,phone,body,kind,status,sent_at) VALUES(?,?,?,?,?,?)", (
-                        data["client_id"], data["phone"], data["body"], data.get("kind", "Serwis"), "Dostarczono", datetime.now().isoformat(timespec="seconds")
+                        data["client_id"], data["phone"], data["body"], data.get("kind", "Serwis"), "Dostarczono", local_now().isoformat(timespec="seconds")
                     ))
                     return self.commit_response(db, {"id": cur.lastrowid, "message": "Wiadomość wysłana"}, 201)
                 if path == "/api/inventory":
@@ -2308,7 +2368,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if "status" in data:
                         closed_statuses = {"Zakończone", "Anulowane"}
                         if data["status"] in closed_statuses and (current_status["status"] not in closed_statuses or not current_status["closed_at"]):
-                            db.execute("UPDATE orders SET closed_at=? WHERE id=?", (datetime.now().isoformat(timespec="seconds"), order_id))
+                            db.execute("UPDATE orders SET closed_at=? WHERE id=?", (local_now().isoformat(timespec="seconds"), order_id))
                         elif data["status"] not in closed_statuses and current_status["status"] in closed_statuses:
                             db.execute("UPDATE orders SET closed_at=NULL WHERE id=?", (order_id,))
                     if "items" in data and user["role"] != ROLE_WORKER:

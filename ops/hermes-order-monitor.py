@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 
 
-NOVA_URL = os.environ.get("NOVA_URL", "https://nova.185-70-198-140.sslip.io").rstrip("/")
+NOVA_URL = os.environ.get("NOVA_URL", "").strip().rstrip("/")
 TOKEN = os.environ.get("NOVA_INTEGRATION_TOKEN", "").strip()
 HERMES_BIN = os.environ.get("HERMES_BIN", "/home/hermes/.local/bin/hermes")
 
@@ -41,6 +41,8 @@ def format_message(items):
 def main():
     if not TOKEN:
         raise RuntimeError("NOVA_INTEGRATION_TOKEN is not configured")
+    if not NOVA_URL:
+        raise RuntimeError("NOVA_URL is not configured")
     result = api("/api/integrations/hermes/notifications")
     items = result.get("notifications") or []
     if not result.get("enabled") or not items:

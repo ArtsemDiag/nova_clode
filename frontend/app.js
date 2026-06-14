@@ -124,7 +124,10 @@ function showFormWarning(form, error) {
   const warning = document.createElement('div');
   warning.className = 'form-warning';
   const title = error.code === 'VIN_OWNER_CONFLICT' ? 'Ten VIN jest już w bazie' : 'Nie można dodać duplikatu';
-  warning.innerHTML = `<strong>${escapeHtml(title)}</strong><span>${escapeHtml(error.message)}</span>`;
+  // Imię/nazwa firmy mogą się powtarzać — pozwalamy dodać mimo ostrzeżenia.
+  // NIP, rejestracja i VIN muszą być unikalne, więc dla nich nie pokazujemy obejścia.
+  const overridable = error.code === 'DUPLICATE_CLIENT_NAME' || error.code === 'DUPLICATE_COMPANY';
+  warning.innerHTML = `<strong>${escapeHtml(title)}</strong><span>${escapeHtml(error.message)}</span>${overridable ? '<button type="button" class="secondary-button compact" data-allow-duplicate>Dodaj mimo to</button>' : ''}`;
   form.prepend(warning);
   warning.scrollIntoView({block:'nearest',behavior:'smooth'});
 }
@@ -196,15 +199,15 @@ async function renderDashboard() {
       <button class="secondary-button" data-action="appointment">□ Zaplanuj wizytę</button>
       <button class="primary-button" data-action="order">＋ Nowe zlecenie</button>`)}
     <div class="kpi-grid">
-      ${kpi('Aktywne zlecenia', data.kpis.active, '▤', 'orange', '<strong>+3</strong> od wczoraj')}
+      ${kpi('Aktywne zlecenia', data.kpis.active, '▤', 'orange', 'W toku')}
       ${kpi('Gotowe do odbioru', data.kpis.ready, '✓', 'green', 'Wymagają kontaktu')}
       ${kpi('Sprzedaż dzisiaj', money(data.kpis.revenue), '↗', 'blue', 'Brutto z dokumentów')}
-      ${kpi('Należności po terminie', money(data.kpis.overdue), '!', 'red', '1 dokument do kontaktu')}
+      ${kpi('Należności po terminie', money(data.kpis.overdue), '!', 'red', 'Do kontaktu')}
       ${kpi('Niski stan magazynu', data.kpis.low_stock, '◇', 'yellow', 'Pozycje do zamówienia')}
     </div>
     <div class="dashboard-grid">
       <section class="panel">
-        <header class="panel-header"><div><h2>Dzisiejszy terminarz</h2><p>${data.appointments.length} wizyt · obłożenie stanowisk 72%</p></div><button class="ghost-button" data-route-link="calendar">Pełny terminarz →</button></header>
+        <header class="panel-header"><div><h2>Dzisiejszy terminarz</h2><p>${data.appointments.length} ${data.appointments.length === 1 ? 'zdarzenie' : 'zdarzeń'} na dziś</p></div><button class="ghost-button" data-route-link="calendar">Pełny terminarz →</button></header>
         <div class="panel-body">${timeline(data.appointments)}</div>
       </section>
       <section class="panel">
@@ -561,12 +564,23 @@ async function importHartFile(file) {
 
 const xmlEscape = value => String(value ?? '').replace(/[<>&'\"]/g, char => ({'<':'&lt;','>':'&gt;','&':'&amp;',"'":'&apos;','\"':'&quot;'}[char]));
 
-function openPrintDocument(title, body) {
+// Otwiera okno wydruku i wywołuje drukowanie z okna głównego.
+// Druk uruchamiamy z rodzica (a nie skryptem inline w nowym oknie),
+// ponieważ polityka CSP `script-src 'self'` blokuje skrypty inline w about:blank.
+function openPrintWindow(html) {
   const popup = window.open('', '_blank', 'width=920,height=1000');
-  if (!popup) return toast('Przeglądarka zablokowała okno wydruku');
+  if (!popup) { toast('Przeglądarka zablokowała okno wydruku'); return null; }
   popup.opener = null;
-  popup.document.write(`<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>body{font:14px Arial,sans-serif;color:#172033;margin:36px}h1{font-size:24px;margin:0 0 6px}.muted{color:#667085}.meta{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.box{border:1px solid #d8dee9;border-radius:8px;padding:14px}table{width:100%;border-collapse:collapse;margin-top:20px}th,td{padding:9px;border-bottom:1px solid #d8dee9;text-align:left}th{background:#f5f7fa}.right{text-align:right}.total{font-size:18px;font-weight:700;margin-top:20px;text-align:right}@media print{body{margin:15mm}}</style></head><body>${body}<script>window.onload=()=>window.print()<\/script></body></html>`);
+  popup.document.write(html);
   popup.document.close();
+  const triggerPrint = () => { try { popup.focus(); popup.print(); } catch (error) { /* okno mogło zostać zamknięte */ } };
+  if (popup.document.readyState === 'complete') setTimeout(triggerPrint, 350);
+  else popup.addEventListener('load', () => setTimeout(triggerPrint, 350));
+  return popup;
+}
+
+function openPrintDocument(title, body) {
+  openPrintWindow(`<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>body{font:14px Arial,sans-serif;color:#172033;margin:36px}h1{font-size:24px;margin:0 0 6px}.muted{color:#667085}.meta{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:24px 0}.box{border:1px solid #d8dee9;border-radius:8px;padding:14px}table{width:100%;border-collapse:collapse;margin-top:20px}th,td{padding:9px;border-bottom:1px solid #d8dee9;text-align:left}th{background:#f5f7fa}.right{text-align:right}.total{font-size:18px;font-weight:700;margin-top:20px;text-align:right}@media print{body{margin:15mm}}</style></head><body>${body}</body></html>`);
 }
 
 async function printInvoice(id) {
@@ -793,7 +807,7 @@ function buildReportPrintHtml(options) {
 
   return `<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>Raport warsztatu ${escapeHtml(data.period.from)} - ${escapeHtml(data.period.to)}</title><style>
     @page{size:A4 landscape;margin:10mm}*{box-sizing:border-box}body{font:9px Arial;color:#171d28;margin:0}.head{display:flex;justify-content:space-between;gap:24px;border-bottom:3px solid #ed6b3f;padding-bottom:10px;margin-bottom:14px}.brand{font-size:18px;font-weight:900;color:#ed6b3f}.head h1{font-size:20px;margin:4px 0}.meta{text-align:right;line-height:1.55}.meta strong{display:block;font-size:11px}section{margin:0 0 18px;break-inside:auto}h2{font-size:13px;margin:0 0 7px;padding-bottom:4px;border-bottom:1px solid #ed6b3f}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}.metrics div{border:1px solid #d9dde4;padding:7px}.metrics span{display:block;color:#697181;font-size:8px;text-transform:uppercase}.metrics strong{display:block;font-size:13px;margin-top:3px}table{width:100%;border-collapse:collapse;page-break-inside:auto}thead{display:table-header-group}tr{page-break-inside:avoid}th,td{border:1px solid #d9dde4;padding:5px 6px;text-align:left;vertical-align:top}th{background:#f3f5f7;font-size:8px;text-transform:uppercase}.empty{border:1px solid #d9dde4;padding:10px;color:#697181}.footer{margin-top:12px;padding-top:6px;border-top:1px solid #d9dde4;color:#697181;text-align:right}@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
-  </style></head><body><header class="head"><div><div class="brand">NOVA workshop OS</div><h1>Raport warsztatu</h1><div>Analityka administratora</div></div><div class="meta"><strong>${escapeHtml(data.period.from)} – ${escapeHtml(data.period.to)}</strong><span>Pracownik: ${escapeHtml(employee ? `${employee.name} · ${employee.role}` : 'Wszyscy pracownicy')}</span><br><span>Wygenerowano: ${new Date().toLocaleString('pl-PL')}</span></div></header>${sections.join('')}<div class="footer">Nova Workshop CRM · raport administracyjny</div><script>window.addEventListener('load',()=>setTimeout(()=>window.print(),150));<\/script></body></html>`;
+  </style></head><body><header class="head"><div><div class="brand">NOVA workshop OS</div><h1>Raport warsztatu</h1><div>Analityka administratora</div></div><div class="meta"><strong>${escapeHtml(data.period.from)} – ${escapeHtml(data.period.to)}</strong><span>Pracownik: ${escapeHtml(employee ? `${employee.name} · ${employee.role}` : 'Wszyscy pracownicy')}</span><br><span>Wygenerowano: ${new Date().toLocaleString('pl-PL')}</span></div></header>${sections.join('')}<div class="footer">Nova Workshop CRM · raport administracyjny</div></body></html>`;
 }
 
 function printSelectedReport(form) {
@@ -806,11 +820,7 @@ function printSelectedReport(form) {
     show_margin: form.elements.show_margin.checked,
     show_earnings: form.elements.show_earnings.checked,
   };
-  const printWindow = window.open('', '_blank');
-  if (!printWindow) return toast('Przeglądarka zablokowała okno wydruku');
-  printWindow.opener = null;
-  printWindow.document.write(buildReportPrintHtml(options));
-  printWindow.document.close();
+  openPrintWindow(buildReportPrintHtml(options));
   closeModal();
 }
 
@@ -1032,15 +1042,12 @@ function printableOrderForm(order, type) {
   <div class="head"><div><div class="brand">NOVA WORKSHOP</div><h1>${isIntake ? 'Protokół przyjęcia pojazdu' : 'Protokół wydania pojazdu'}</h1></div><div class="meta"><strong>${escapeHtml(order.number)}</strong><br>Data: ${new Date().toLocaleString('pl-PL')}</div></div>
   <h2>Klient i pojazd</h2><div class="grid"><div><strong>Klient:</strong> ${escapeHtml(order.client_name)}<br><strong>Telefon:</strong> ${escapeHtml(order.client_phone)}<br><strong>E-mail:</strong> ${escapeHtml(order.client_email || '—')}</div><div><strong>Pojazd:</strong> ${escapeHtml(order.make)} ${escapeHtml(order.model)} (${order.year || '—'})<br><strong>Rejestracja:</strong> ${escapeHtml(order.registration)}<br><strong>VIN:</strong> ${escapeHtml(order.vin || '—')}</div></div>
   ${isIntake ? `<h2>Dane przyjęcia</h2><div class="grid"><div><strong>Przebieg:</strong> ${order.intake_mileage || order.vehicle_mileage || '________'} km</div><div><strong>Paliwo:</strong> ${escapeHtml(order.fuel_level || '________')}</div><div><strong>Kluczyki:</strong> ${order.keys_count ?? '____'}</div><div><strong>Dokumenty:</strong> ${escapeHtml(order.documents || '________________')}</div></div><h2>Życzenie klienta / zgłaszane usterki</h2><div class="box">${escapeHtml(order.customer_request || '')}<div class="line"></div><div class="line"></div></div><h2>Stan pojazdu i wyposażenie</h2><div class="box">${escapeHtml(order.vehicle_condition || '')}<div class="line"></div><div class="line"></div></div><h2>Oświadczenia i zgody klienta</h2>${consent('Wyrażam zgodę na wykonanie uzgodnionych prac serwisowych.')}${consent('Wyrażam zgodę na wykonanie jazdy próbnej pojazdem przez pracownika serwisu.')}${consent('Akceptuję zmianę uzgodnionej ceny do kwoty 500 zł brutto bez dodatkowego powiadomienia.')}${consent('Zobowiązuję się odebrać pojazd w ciągu 24 godzin od otrzymania informacji o gotowości pojazdu.')}` : `<h2>Wykonane prace i części</h2><table><thead><tr><th>Lp.</th><th>Typ</th><th>Pozycja</th><th>Nr kat.</th><th>Ilość</th><th>Wartość netto</th></tr></thead><tbody>${items || '<tr><td colspan="6">Brak pozycji</td></tr>'}</tbody></table><div class="total">Razem netto: ${money(order.net_total)}</div><h2>Potwierdzenie wydania</h2><div class="box">Uwagi przy wydaniu: ${escapeHtml(order.release_notes || '')}<div class="line"></div><div class="line"></div></div>${consent('Potwierdzam odbiór pojazdu, kluczyków i pozostawionych dokumentów.')}${consent('Zapoznałem/am się z zakresem wykonanych prac i zaleceniami serwisu.')}${consent('Nie zgłaszam zastrzeżeń do stanu pojazdu w chwili odbioru.')}`}
-  <p class="note">Dokument sporządzono w dwóch jednobrzmiących egzemplarzach, po jednym dla klienta i serwisu.</p><div class="signatures"><div class="signature">Data i podpis klienta</div><div class="signature">Podpis pracownika serwisu</div></div><script>window.onload=()=>window.print()<\/script></body></html>`;
+  <p class="note">Dokument sporządzono w dwóch jednobrzmiących egzemplarzach, po jednym dla klienta i serwisu.</p><div class="signatures"><div class="signature">Data i podpis klienta</div><div class="signature">Podpis pracownika serwisu</div></div></body></html>`;
 }
 
 function printOrderForm(type) {
   if (!state.currentOrder) return;
-  const popup = window.open('', '_blank', 'width=900,height=1000');
-  if (!popup) return toast('Przeglądarka zablokowała okno wydruku');
-  popup.document.write(printableOrderForm(state.currentOrder, type));
-  popup.document.close();
+  openPrintWindow(printableOrderForm(state.currentOrder, type));
 }
 
 async function openDocumentScanner(context = {}) {
@@ -1306,6 +1313,20 @@ async function submitForm(form, path) {
 
 document.addEventListener('click', async event => {
   const close = event.target.closest('[data-close-modal]'); if (close) return closeModal();
+  const allowDuplicate = event.target.closest('[data-allow-duplicate]');
+  if (allowDuplicate) {
+    const form = allowDuplicate.closest('form');
+    if (form) {
+      if (!form.querySelector('input[name="allow_duplicate"]')) {
+        const hidden = document.createElement('input');
+        hidden.type = 'hidden'; hidden.name = 'allow_duplicate'; hidden.value = '1';
+        form.appendChild(hidden);
+      }
+      if (form.requestSubmit) form.requestSubmit();
+      else form.dispatchEvent(new Event('submit', {cancelable:true, bubbles:true}));
+    }
+    return;
+  }
   const backToOrder = event.target.closest('[data-back-to-order]'); if (backToOrder) return openModal({title:'Nowe zlecenie warsztatowe',content:orderForm(state.orderDraft || {})});
   const route = event.target.closest('[data-route-link]'); if (route) { location.hash = route.dataset.routeLink; return; }
   const action = event.target.closest('[data-action]')?.dataset.action;
