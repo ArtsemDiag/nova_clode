@@ -11,11 +11,20 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend.server import DB_PATH, NOTIFICATION_DEFAULTS, notification_candidates, parse_registration_document
+from backend.server import DB_PATH, NOTIFICATION_DEFAULTS, notification_candidates, parse_hart_purchase_xml, parse_registration_document
 
 
 BASE = os.environ.get("API_BASE", "http://127.0.0.1:8080/api")
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def hart_xml(number="31/29/2026/0016040", code="073 047", quantity=4):
+    return f'''<?xml version="1.0" encoding="utf-8"?>
+<DocumentElement><nag><sprzedawca_naz>HART Sp. z o.o.</sprzedawca_naz><sprzedawca_nip>7542748922</sprzedawca_nip>
+<nabywca_naz>TEST</nabywca_naz><rod_d_kod>FRA</rod_d_kod><wal_kod>PLN</wal_kod><numer>{number}</numer>
+<dat_w>2026-05-28</dat_w><dat_pl>2026-06-11</dat_pl><dat_spr>2026-05-23</dat_spr><war_n>{quantity * 10:.2f}</war_n><war_b>{quantity * 12.3:.2f}</war_b><war_v>{quantity * 2.3:.2f}</war_v></nag>
+<poz><lp>1</lp><tow_kod>{code}</tow_kod><indeks>109171</indeks><kod_kre>3374650290409</kod_kre>
+<nazwa>(GTU_03) OLEJ 5W30 TEST 4L</nazwa><opis>OLEJ TEST</opis><ilosc>{quantity}</ilosc><cena>10</cena><cenadet>10</cenadet><vat>23</vat><nr_wz>WZ-TEST</nr_wz></poz></DocumentElement>'''
 
 
 def check(condition, message):
@@ -49,7 +58,7 @@ class ApiClient:
 
 
 def initial_admin_credentials():
-    path = ROOT / "data" / "initial-admin.txt"
+    path = Path(os.environ.get("DATA_DIR", ROOT / "data")) / "initial-admin.txt"
     values = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         key, value = line.split(":", 1)
@@ -70,6 +79,9 @@ def parser_checks():
     check(parsed["registration"] == "PCH PM85" and parsed["vin"] == "WVGZZZ1TZEW010883", "parser odczytuje rejestrację i VIN")
     check(parsed["make"] == "VOLKSWAGEN" and parsed["model"] == "TOURAN" and parsed["engine_capacity"] == "1968", "parser odczytuje dane pojazdu")
     check(parsed["year"] == "2013", "parser wybiera najwcześniejszy rok z pola B")
+    purchase = parse_hart_purchase_xml(hart_xml())
+    check(purchase["supplier"] == "HART Sp. z o.o." and purchase["net"] == 40, "parser rozpoznaje nagłówek XML HART")
+    check(purchase["items"][0]["sku"] == "HART-073047" and purchase["items"][0]["barcode"] == "3374650290409", "parser rozpoznaje część, indeks i EAN HART")
     now = datetime(2026, 6, 13, 12, 0)
     settings = {**NOTIFICATION_DEFAULTS, "enabled": 1, "quiet_start": "22:00", "quiet_end": "06:00"}
     order = {
@@ -95,12 +107,12 @@ def cleanup(marker):
             db.execute(f"DELETE FROM orders WHERE client_id IN ({placeholders})", client_ids)
             db.execute(f"DELETE FROM vehicles WHERE client_id IN ({placeholders})", client_ids)
             db.execute(f"DELETE FROM clients WHERE id IN ({placeholders})", client_ids)
-        purchase_ids = [row[0] for row in db.execute("SELECT id FROM purchases WHERE supplier=?", (marker,))]
+        purchase_ids = [row[0] for row in db.execute("SELECT id FROM purchases WHERE supplier=? OR number LIKE ?", (marker, marker + "%"))]
         if purchase_ids:
             placeholders = ",".join("?" for _ in purchase_ids)
             db.execute(f"DELETE FROM purchase_items WHERE purchase_id IN ({placeholders})", purchase_ids)
             db.execute(f"DELETE FROM purchases WHERE id IN ({placeholders})", purchase_ids)
-        db.execute("DELETE FROM inventory WHERE sku=? OR sku LIKE 'TEST-%'", (marker,))
+        db.execute("DELETE FROM inventory WHERE sku=? OR sku LIKE 'TEST-%' OR sku LIKE 'HART-TEST-%'", (marker,))
         db.execute("DELETE FROM app_users WHERE username LIKE ?", (marker.lower() + "%",))
         db.execute("DELETE FROM login_attempts WHERE identifier LIKE ?", ("%" + marker.lower() + "%",))
         db.execute("DELETE FROM employees WHERE name=?", (marker,))
@@ -215,6 +227,34 @@ def main():
         status, detail = advisor.request(f"/orders/{order['id']}")
         check(status == 200 and len(detail["items"]) == 2 and detail["photo_limit"] == 10, "karta zlecenia zapisuje pozycje i galerię")
 
+        hart_document = hart_xml(number=f"{marker}/HART", code=marker, quantity=4)
+        status, hart_preview = admin.request("/purchases/import/preview", "POST", {"xml": hart_document})
+        check(status == 200 and len(hart_preview["items"]) == 1 and hart_preview["orders"], "administrator widzi podgląd XML HART i aktywne zlecenia")
+        status, hart_import = admin.request("/purchases/import/commit", "POST", {"xml": hart_document, "decisions": [{
+            "position": 0, "sale_price": 18, "allocations": [{"order_id": order["id"], "quantity": 2}],
+        }]})
+        check(status == 201 and hart_import.get("allocated_orders") == 1, "import HART przydziela część dostawy do zlecenia")
+        status, stock_items = admin.request("/inventory")
+        check(status == 200 and isinstance(stock_items, list), "administrator odczytuje magazyn po imporcie HART")
+        hart_sku = f"HART-{marker.upper()}"
+        hart_stock = next((item for item in stock_items if item["sku"] == hart_sku), None)
+        check(hart_stock is not None, f"zaimportowana pozycja HART istnieje w magazynie: {[item['sku'] for item in stock_items]}")
+        check(hart_stock["quantity"] == 2 and hart_stock["purchase_price"] == 10 and hart_stock["sale_price"] == 18, "nieprzydzielona część dostawy HART pozostaje na magazynie")
+        status, detail = advisor.request(f"/orders/{order['id']}")
+        hart_order_item = next(item for item in detail["items"] if item["sku"] == hart_sku)
+        check(hart_order_item["quantity"] == 2 and hart_order_item["unit_price"] == 18 and hart_order_item["purchase_item_id"], "część HART trafia do zlecenia z ustaloną ceną sprzedaży i źródłem")
+        status, _ = advisor.request(f"/orders/{order['id']}", "PATCH", {"items": [{
+            "kind": item["kind"], "name": item["name"], "sku": item["sku"], "quantity": item["quantity"],
+            "unit_price": item["unit_price"], "purchase_item_id": item.get("purchase_item_id"),
+        } for item in detail["items"]]})
+        check(status == 200, "ponowny zapis zlecenia zachowuje importowane części HART")
+        status, stock_items = admin.request("/inventory")
+        hart_stock = next(item for item in stock_items if item["sku"] == hart_sku)
+        check(hart_stock["quantity"] == 2, "ponowny zapis zlecenia nie zmienia pozostałości dostawy HART")
+        expected_completed_turnover = detail["net_total"]
+        status, duplicate_hart = admin.request("/purchases/import/preview", "POST", {"xml": hart_document})
+        check(status == 400 and "już" in duplicate_hart.get("error", ""), "ten sam XML HART nie może zostać zaimportowany ponownie")
+
         status, hidden_order = advisor.request("/orders", "POST", {
             "client_id": client["id"], "vehicle_id": client["vehicle_id"], "title": "Zlecenie bez przypisania",
         })
@@ -272,7 +312,7 @@ def main():
         check(status == 200, "doradca może zamknąć zlecenie")
         status, clients_after_close = advisor.request("/clients")
         tested_client = next(item for item in clients_after_close if item["id"] == client["id"])
-        check(status == 200 and tested_client["lifetime_value"] == 125, "obrót klienta sumuje wartość zakończonych zleceń")
+        check(status == 200 and tested_client["lifetime_value"] == expected_completed_turnover, "obrót klienta sumuje wartość zakończonych zleceń")
         status, locked_order = advisor.request(f"/orders/{order['id']}", "PATCH", {"status": "W realizacji"})
         check(status == 400 and "administrator" in locked_order.get("error", "").lower(), "doradca nie może ponownie otworzyć zakończonego zlecenia")
         status, closed_count = advisor.request("/order-count")

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -196,6 +197,85 @@ def normalized_company_name(value):
 
 def normalized_nip(value):
     return re.sub(r"\D", "", str(value or ""))
+
+
+def purchase_category(name):
+    value = str(name or "").upper()
+    if "OLEJ" in value:
+        return "Oleje i płyny"
+    if any(token in value for token in ("AMORT", "SWORZEN", "LOZYSKO", "ŁOŻYSKO")):
+        return "Zawieszenie"
+    if "SONDA" in value:
+        return "Układ wydechowy"
+    return "Części samochodowe"
+
+
+def parse_hart_purchase_xml(xml_text):
+    raw = str(xml_text or "")
+    if not raw.strip() or len(raw.encode("utf-8")) > 2 * 1024 * 1024:
+        raise ValueError("Plik XML jest pusty lub przekracza limit 2 MB")
+    if re.search(r"<!DOCTYPE|<!ENTITY", raw, re.IGNORECASE):
+        raise ValueError("Plik XML zawiera niedozwolone deklaracje")
+    try:
+        root = ET.fromstring(raw.lstrip("\ufeff"))
+    except ET.ParseError as exc:
+        raise ValueError(f"Nieprawidłowy plik XML: {exc}") from exc
+    if root.tag != "DocumentElement" or root.find("nag") is None:
+        raise ValueError("Nie rozpoznano struktury dokumentu HART")
+
+    def fields(node):
+        return {child.tag: (child.text or "").strip() for child in node}
+
+    header = fields(root.find("nag"))
+    supplier = re.sub(r"\s+", " ", header.get("sprzedawca_naz", "")).strip()
+    if "HART" not in supplier.upper():
+        raise ValueError("Ten importer obsługuje obecnie pliki XML firmy HART")
+    number = header.get("numer", "").strip()
+    issued_at = header.get("dat_w", "")[:10]
+    due_at = (header.get("dat_pl") or issued_at)[:10]
+    date.fromisoformat(issued_at)
+    date.fromisoformat(due_at)
+    if not number:
+        raise ValueError("Dokument nie zawiera numeru")
+
+    items = []
+    for position, node in enumerate(root.findall("poz")):
+        item = fields(node)
+        supplier_sku = re.sub(r"\s+", " ", item.get("tow_kod", "")).strip().upper()
+        manufacturer_sku = re.sub(r"\s+", " ", item.get("indeks", "")).strip().upper()
+        barcode_match = re.search(r"(?<!\d)(\d{8,14})(?!\d)", item.get("kod_kre", ""))
+        barcode = barcode_match.group(1) if barcode_match else ""
+        name = re.sub(r"^\(GTU_\d+\)\s*", "", item.get("nazwa", ""), flags=re.IGNORECASE).strip()
+        quantity = float(item.get("ilosc") or 0)
+        unit_price = float(item.get("cena") or 0)
+        vat = float(item.get("vat") or header.get("vat") or 23)
+        if not supplier_sku or not name or quantity <= 0 or unit_price < 0 or not 0 <= vat <= 100:
+            raise ValueError(f"Pozycja {position + 1} ma nieprawidłowe dane")
+        non_stock = bool(re.search(r"OP[ŁL]ATA|TRANSPORT|LOGISTYCZ", name, re.IGNORECASE))
+        inventory_sku = "HART-" + re.sub(r"\s+", "", supplier_sku)
+        items.append({
+            "position": position, "sku": inventory_sku,
+            "supplier_sku": supplier_sku, "manufacturer_sku": manufacturer_sku,
+            "barcode": barcode, "name": name, "description": item.get("opis", "").strip(),
+            "category": "Usługi dostawcy" if non_stock else purchase_category(name),
+            "quantity": quantity, "unit_price": unit_price,
+            "sale_price": round(unit_price * 1.30, 2), "vat": vat,
+            "source_wz": item.get("nr_wz", "").strip(), "stock_item": not non_stock,
+        })
+    if not items:
+        raise ValueError("Dokument nie zawiera pozycji")
+    calculated_net = round(sum(item["quantity"] * item["unit_price"] for item in items), 2)
+    declared_net = float(header.get("war_n") or calculated_net)
+    if abs(calculated_net - declared_net) > 0.02:
+        raise ValueError("Suma pozycji nie zgadza się z wartością dokumentu")
+    return {
+        "source_type": "HART_XML", "source_hash": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        "number": number, "supplier": supplier, "supplier_nip": normalized_nip(header.get("sprzedawca_nip")),
+        "issued_at": issued_at, "sale_at": (header.get("dat_spr") or "")[:10], "due_at": due_at,
+        "currency": header.get("wal_kod") or "PLN", "vat": items[0]["vat"],
+        "net": calculated_net, "gross": round(float(header.get("war_b") or 0), 2),
+        "payment_method": header.get("spo_pl_naz", ""), "items": items,
+    }
 
 
 def normalized_vin(value):
@@ -566,6 +646,7 @@ def init_db():
                 unit_price REAL NOT NULL DEFAULT 0,
                 purchase_price REAL NOT NULL DEFAULT 0,
                 stock_deducted REAL NOT NULL DEFAULT 0,
+                purchase_item_id INTEGER REFERENCES purchase_items(id) ON DELETE SET NULL,
                 notes TEXT DEFAULT '',
                 position INTEGER NOT NULL DEFAULT 0
             );
@@ -647,7 +728,9 @@ def init_db():
                 vat REAL NOT NULL DEFAULT 23,
                 currency TEXT NOT NULL DEFAULT 'PLN',
                 notes TEXT DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'Zaksięgowana'
+                status TEXT NOT NULL DEFAULT 'Zaksięgowana',
+                source_type TEXT DEFAULT '',
+                source_hash TEXT DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS purchase_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -657,7 +740,21 @@ def init_db():
                 category TEXT NOT NULL DEFAULT 'Inne',
                 quantity REAL NOT NULL,
                 unit_price REAL NOT NULL,
+                sale_price REAL NOT NULL DEFAULT 0,
+                supplier_sku TEXT DEFAULT '',
+                manufacturer_sku TEXT DEFAULT '',
+                barcode TEXT DEFAULT '',
+                source_wz TEXT DEFAULT '',
+                stock_item INTEGER NOT NULL DEFAULT 1,
                 position INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS purchase_item_allocations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                purchase_item_id INTEGER NOT NULL REFERENCES purchase_items(id) ON DELETE CASCADE,
+                order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                order_item_id INTEGER REFERENCES order_items(id) ON DELETE SET NULL,
+                quantity REAL NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -768,6 +865,8 @@ def init_db():
             db.execute("ALTER TABLE order_items ADD COLUMN purchase_price REAL NOT NULL DEFAULT 0")
         if "stock_deducted" not in order_item_columns:
             db.execute("ALTER TABLE order_items ADD COLUMN stock_deducted REAL NOT NULL DEFAULT 0")
+        if "purchase_item_id" not in order_item_columns:
+            db.execute("ALTER TABLE order_items ADD COLUMN purchase_item_id INTEGER REFERENCES purchase_items(id) ON DELETE SET NULL")
         purchase_columns = {row[1] for row in db.execute("PRAGMA table_info(purchases)")}
         purchase_migrations = {
             "supplier_nip": "TEXT DEFAULT ''",
@@ -775,10 +874,25 @@ def init_db():
             "vat": "REAL NOT NULL DEFAULT 23",
             "currency": "TEXT NOT NULL DEFAULT 'PLN'",
             "notes": "TEXT DEFAULT ''",
+            "source_type": "TEXT DEFAULT ''",
+            "source_hash": "TEXT DEFAULT ''",
         }
         for column, definition in purchase_migrations.items():
             if column not in purchase_columns:
                 db.execute(f"ALTER TABLE purchases ADD COLUMN {column} {definition}")
+        purchase_item_columns = {row[1] for row in db.execute("PRAGMA table_info(purchase_items)")}
+        purchase_item_migrations = {
+            "sale_price": "REAL NOT NULL DEFAULT 0",
+            "supplier_sku": "TEXT DEFAULT ''",
+            "manufacturer_sku": "TEXT DEFAULT ''",
+            "barcode": "TEXT DEFAULT ''",
+            "source_wz": "TEXT DEFAULT ''",
+            "stock_item": "INTEGER NOT NULL DEFAULT 1",
+        }
+        for column, definition in purchase_item_migrations.items():
+            if column not in purchase_item_columns:
+                db.execute(f"ALTER TABLE purchase_items ADD COLUMN {column} {definition}")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS purchases_source_hash ON purchases(source_hash) WHERE TRIM(source_hash)<>''")
         db.execute("""UPDATE order_items
                       SET purchase_price=COALESCE((SELECT purchase_price FROM inventory WHERE inventory.sku=order_items.sku),0)
                       WHERE kind='part' AND purchase_price=0 AND TRIM(sku)<>''""")
@@ -910,6 +1024,116 @@ def joined_orders(db, where="", params=()):
         LEFT JOIN employees e ON e.id=o.employee_id
         {where} ORDER BY CASE o.status WHEN 'Pilne' THEN 0 ELSE 1 END, o.due_at, o.id DESC
     """, params)
+
+
+def save_purchase(db, data):
+    number = str(data.get("number") or "").strip()
+    supplier = re.sub(r"\s+", " ", str(data.get("supplier") or "").strip())
+    issued_at = str(data.get("issued_at") or date.today())[:10]
+    due_at = str(data.get("due_at") or issued_at)[:10]
+    date.fromisoformat(issued_at)
+    date.fromisoformat(due_at)
+    if not number or not supplier:
+        raise ValueError("Numer dokumentu i dostawca są wymagane")
+    source_hash = str(data.get("source_hash") or "").strip().lower()
+    if source_hash and not re.fullmatch(r"[0-9a-f]{64}", source_hash):
+        raise ValueError("Nieprawidłowy identyfikator pliku źródłowego")
+    duplicate = db.execute("SELECT 1 FROM purchases WHERE number=? AND supplier=? COLLATE NOCASE", (number, supplier)).fetchone()
+    if duplicate or (source_hash and db.execute("SELECT 1 FROM purchases WHERE source_hash=?", (source_hash,)).fetchone()):
+        raise ValueError("Taki dokument tego dostawcy jest już zapisany")
+    vat = float(data.get("vat") or 0)
+    if not 0 <= vat <= 100:
+        raise ValueError("Nieprawidłowa stawka VAT")
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("Zakup musi zawierać co najmniej jedną pozycję")
+    items = []
+    for position, item in enumerate(raw_items):
+        sku = str(item.get("sku") or "").strip().upper()
+        name = re.sub(r"\s+", " ", str(item.get("name") or "").strip())
+        category = re.sub(r"\s+", " ", str(item.get("category") or "Inne").strip()) or "Inne"
+        quantity = float(item.get("quantity") or 0)
+        unit_price = float(item.get("unit_price") or 0)
+        sale_price = float(item.get("sale_price") or 0)
+        stock_item = 1 if item.get("stock_item", True) in (True, 1, "1", "true", "on") else 0
+        allocations = item.get("allocations") or []
+        if not sku or not name or quantity <= 0 or unit_price < 0 or sale_price < 0:
+            raise ValueError("Każda pozycja zakupu wymaga SKU, nazwy, dodatniej ilości i prawidłowej ceny")
+        if not isinstance(allocations, list) or len(allocations) > 20:
+            raise ValueError(f"Pozycja {position + 1} ma nieprawidłowy podział na zlecenia")
+        prepared_allocations = []
+        allocated = 0.0
+        for allocation in allocations:
+            order_id = int(allocation.get("order_id") or 0)
+            allocated_quantity = float(allocation.get("quantity") or 0)
+            if not order_id or allocated_quantity <= 0:
+                continue
+            if not stock_item:
+                raise ValueError(f"Pozycji „{name}” nie można dodać do zlecenia jako części")
+            order = db.execute("SELECT id,status FROM orders WHERE id=?", (order_id,)).fetchone()
+            if not order or order["status"] in ("Zakończone", "Anulowane"):
+                raise ValueError(f"Wybrane zlecenie dla pozycji „{name}” nie jest aktywne")
+            allocated += allocated_quantity
+            prepared_allocations.append((order_id, allocated_quantity))
+        if allocated > quantity + 1e-9:
+            raise ValueError(f"Rozdzielono więcej sztuk pozycji „{name}” niż zawiera dokument")
+        items.append({
+            "sku": sku, "name": name, "category": category, "quantity": quantity,
+            "unit_price": unit_price, "sale_price": sale_price, "stock_item": stock_item,
+            "supplier_sku": str(item.get("supplier_sku") or "").strip(),
+            "manufacturer_sku": str(item.get("manufacturer_sku") or "").strip(),
+            "barcode": re.sub(r"\D", "", str(item.get("barcode") or "")),
+            "source_wz": str(item.get("source_wz") or "").strip(),
+            "position": int(item.get("position", position)), "allocations": prepared_allocations,
+        })
+    net = round(sum(item["quantity"] * item["unit_price"] for item in items), 2)
+    cur = db.execute("""INSERT INTO purchases(number,supplier,supplier_nip,issued_at,due_at,net,vat,currency,notes,status,source_type,source_hash)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (
+        number, supplier, normalized_nip(data.get("supplier_nip")), issued_at, due_at, net, vat,
+        str(data.get("currency") or "PLN"), str(data.get("notes") or "").strip(),
+        str(data.get("status") or "Zaksięgowana"), str(data.get("source_type") or ""), source_hash,
+    ))
+    purchase_id = cur.lastrowid
+    affected_orders = set()
+    for item in items:
+        item_cur = db.execute("""INSERT INTO purchase_items(
+            purchase_id,sku,name,category,quantity,unit_price,sale_price,supplier_sku,manufacturer_sku,barcode,source_wz,stock_item,position
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            purchase_id,item["sku"],item["name"],item["category"],item["quantity"],item["unit_price"],item["sale_price"],
+            item["supplier_sku"],item["manufacturer_sku"],item["barcode"],item["source_wz"],item["stock_item"],item["position"],
+        ))
+        purchase_item_id = item_cur.lastrowid
+        if not item["stock_item"]:
+            continue
+        existing = db.execute("SELECT id,sale_price,barcode FROM inventory WHERE sku=? COLLATE NOCASE", (item["sku"],)).fetchone()
+        if existing:
+            db.execute("""UPDATE inventory SET quantity=quantity+?,name=?,category=?,purchase_price=?,
+                          sale_price=CASE WHEN ?>0 THEN ? ELSE sale_price END,
+                          barcode=CASE WHEN TRIM(barcode)='' THEN ? ELSE barcode END WHERE id=?""",
+                       (item["quantity"],item["name"],item["category"],item["unit_price"],item["sale_price"],item["sale_price"],item["barcode"],existing["id"]))
+        else:
+            db.execute("""INSERT INTO inventory(sku,name,category,quantity,purchase_price,sale_price,barcode)
+                          VALUES(?,?,?,?,?,?,?)""", (item["sku"],item["name"],item["category"],item["quantity"],item["unit_price"],item["sale_price"],item["barcode"]))
+        for order_id, allocated_quantity in item["allocations"]:
+            next_position = db.execute("SELECT COALESCE(MAX(position),-1)+1 FROM order_items WHERE order_id=?", (order_id,)).fetchone()[0]
+            order_item = db.execute("""INSERT INTO order_items(
+                order_id,kind,name,sku,quantity,unit_price,purchase_price,stock_deducted,purchase_item_id,notes,position
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (
+                order_id,"part",item["name"],item["sku"],allocated_quantity,item["sale_price"],item["unit_price"],allocated_quantity,purchase_item_id,
+                f"HART · {number}" + (f" · WZ {item['source_wz']}" if item["source_wz"] else ""),next_position,
+            ))
+            db.execute("UPDATE inventory SET quantity=quantity-? WHERE sku=? COLLATE NOCASE", (allocated_quantity,item["sku"]))
+            db.execute("""INSERT INTO purchase_item_allocations(purchase_item_id,order_id,order_item_id,quantity)
+                          VALUES(?,?,?,?)""", (purchase_item_id,order_id,order_item.lastrowid,allocated_quantity))
+            affected_orders.add(order_id)
+    for order_id in affected_orders:
+        totals = db.execute("""SELECT
+            COALESCE(SUM(CASE WHEN kind='service' THEN quantity*unit_price ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN kind='part' THEN quantity*unit_price ELSE 0 END),0)
+            FROM order_items WHERE order_id=?""", (order_id,)).fetchone()
+        db.execute("UPDATE orders SET labor_net=?,parts_net=?,updated_at=? WHERE id=?", (totals[0],totals[1],local_now().isoformat(timespec="seconds"),order_id))
+    return {"id": purchase_id, "net": net, "allocated_orders": len(affected_orders),
+            "message": "XML HART zaimportowany, a części przyjęte i rozdzielone" if data.get("source_type") == "HART_XML" else "Zakup zapisany, a towar przyjęty do magazynu"}
 
 
 def calendar_events(db, day, employee_id=None, active_orders_only=False):
@@ -1877,53 +2101,35 @@ class Handler(SimpleHTTPRequestHandler):
                         str(data.get("status") or "Do zapłaty"),str(data.get("currency") or "PLN"),
                     ))
                     return self.commit_response(db, {"id": cur.lastrowid, "number": number, "message": "Dokument sprzedaży został wystawiony"}, 201)
+                if path == "/api/purchases/import/preview":
+                    parsed = parse_hart_purchase_xml(data.get("xml"))
+                    duplicate = db.execute("SELECT id FROM purchases WHERE source_hash=? OR (number=? AND supplier=? COLLATE NOCASE)",
+                                           (parsed["source_hash"],parsed["number"],parsed["supplier"])).fetchone()
+                    if duplicate:
+                        raise ValueError("Ten dokument HART został już zaimportowany")
+                    for item in parsed["items"]:
+                        stock = db.execute("SELECT sale_price FROM inventory WHERE sku=? COLLATE NOCASE", (item["sku"],)).fetchone()
+                        if stock and float(stock["sale_price"]) > 0:
+                            item["sale_price"] = float(stock["sale_price"])
+                    parsed["orders"] = joined_orders(db, "WHERE o.status NOT IN ('Zakończone','Anulowane')")
+                    return self.json_response(parsed)
+                if path == "/api/purchases/import/commit":
+                    parsed = parse_hart_purchase_xml(data.get("xml"))
+                    decisions = data.get("decisions") or []
+                    if not isinstance(decisions, list):
+                        raise ValueError("Nieprawidłowy podział pozycji")
+                    by_position = {int(item.get("position")): item for item in decisions}
+                    for item in parsed["items"]:
+                        decision = by_position.get(item["position"], {})
+                        item["sale_price"] = float(decision.get("sale_price") or item["sale_price"])
+                        item["allocations"] = decision.get("allocations") or []
+                    parsed["status"] = "Zaksięgowana"
+                    parsed["notes"] = f"Import XML HART" + (f" · sprzedaż {parsed['sale_at']}" if parsed["sale_at"] else "")
+                    result = save_purchase(db, parsed)
+                    return self.commit_response(db, result, 201)
                 if path == "/api/purchases":
-                    number = str(data.get("number") or "").strip()
-                    supplier = re.sub(r"\s+", " ", str(data.get("supplier") or "").strip())
-                    issued_at = str(data.get("issued_at") or date.today())[:10]
-                    due_at = str(data.get("due_at") or issued_at)[:10]
-                    date.fromisoformat(issued_at)
-                    date.fromisoformat(due_at)
-                    if not number or not supplier:
-                        raise ValueError("Numer dokumentu i dostawca są wymagane")
-                    if db.execute("SELECT 1 FROM purchases WHERE number=? AND supplier=? COLLATE NOCASE", (number, supplier)).fetchone():
-                        raise ValueError("Taki dokument tego dostawcy jest już zapisany")
-                    vat = float(data.get("vat") or 0)
-                    if not 0 <= vat <= 100:
-                        raise ValueError("Nieprawidłowa stawka VAT")
-                    raw_items = data.get("items")
-                    if not isinstance(raw_items, list) or not raw_items:
-                        raise ValueError("Zakup musi zawierać co najmniej jedną pozycję")
-                    items = []
-                    for position, item in enumerate(raw_items):
-                        sku = str(item.get("sku") or "").strip().upper()
-                        name = re.sub(r"\s+", " ", str(item.get("name") or "").strip())
-                        category = re.sub(r"\s+", " ", str(item.get("category") or "Inne").strip()) or "Inne"
-                        quantity = float(item.get("quantity") or 0)
-                        unit_price = float(item.get("unit_price") or 0)
-                        sale_price = float(item.get("sale_price") or 0)
-                        if not sku or not name or quantity <= 0 or unit_price < 0 or sale_price < 0:
-                            raise ValueError("Każda pozycja zakupu wymaga SKU, nazwy, dodatniej ilości i prawidłowej ceny")
-                        items.append((sku,name,category,quantity,unit_price,sale_price,position))
-                    net = round(sum(item[3] * item[4] for item in items), 2)
-                    cur = db.execute("""INSERT INTO purchases(number,supplier,supplier_nip,issued_at,due_at,net,vat,currency,notes,status)
-                                      VALUES(?,?,?,?,?,?,?,?,?,?)""", (
-                        number,supplier,normalized_nip(data.get("supplier_nip")),issued_at,due_at,net,vat,
-                        str(data.get("currency") or "PLN"),str(data.get("notes") or "").strip(),str(data.get("status") or "Zaksięgowana"),
-                    ))
-                    purchase_id = cur.lastrowid
-                    for sku,name,category,quantity,unit_price,sale_price,position in items:
-                        db.execute("""INSERT INTO purchase_items(purchase_id,sku,name,category,quantity,unit_price,position)
-                                      VALUES(?,?,?,?,?,?,?)""", (purchase_id,sku,name,category,quantity,unit_price,position))
-                        existing = db.execute("SELECT id,sale_price FROM inventory WHERE sku=? COLLATE NOCASE", (sku,)).fetchone()
-                        if existing:
-                            db.execute("""UPDATE inventory SET quantity=quantity+?,name=?,category=?,purchase_price=?,
-                                          sale_price=CASE WHEN ?>0 THEN ? ELSE sale_price END WHERE id=?""",
-                                       (quantity,name,category,unit_price,sale_price,sale_price,existing["id"]))
-                        else:
-                            db.execute("""INSERT INTO inventory(sku,name,category,quantity,purchase_price,sale_price)
-                                          VALUES(?,?,?,?,?,?)""", (sku,name,category,quantity,unit_price,sale_price))
-                    return self.commit_response(db, {"id": purchase_id, "net": net, "message": "Zakup zapisany, a towar przyjęty do magazynu"}, 201)
+                    result = save_purchase(db, data)
+                    return self.commit_response(db, result, 201)
                 if path == "/api/messages":
                     cur = db.execute("INSERT INTO messages(client_id,phone,body,kind,status,sent_at) VALUES(?,?,?,?,?,?)", (
                         data["client_id"], data["phone"], data["body"], data.get("kind", "Serwis"), "Dostarczono", datetime.now().isoformat(timespec="seconds")
@@ -2124,6 +2330,7 @@ class Handler(SimpleHTTPRequestHandler):
                             sku = str(item.get("sku", "")).strip().upper()
                             quantity = float(item.get("quantity") or 1)
                             unit_price = float(item.get("unit_price") or 0)
+                            purchase_item_id = int(item.get("purchase_item_id") or 0) or None
                             if quantity <= 0 or unit_price < 0:
                                 raise ValueError("Ilość musi być dodatnia, a cena nie może być ujemna")
                             purchase_price = 0
@@ -2135,7 +2342,11 @@ class Handler(SimpleHTTPRequestHandler):
                                 purchase_price = float(stock_item["purchase_price"])
                                 stock_deducted = quantity
                                 new_allocations[sku] = new_allocations.get(sku, 0) + quantity
-                            prepared.append((order_id,kind,str(item["name"]).strip(),sku,quantity,unit_price,purchase_price,stock_deducted,str(item.get("notes", "")).strip(),position))
+                            if purchase_item_id:
+                                source_item = db.execute("SELECT id,sku,quantity FROM purchase_items WHERE id=?", (purchase_item_id,)).fetchone()
+                                if not source_item or source_item["sku"].upper() != sku:
+                                    raise ValueError("Nieprawidłowe powiązanie części z dokumentem zakupu")
+                            prepared.append((order_id,kind,str(item["name"]).strip(),sku,quantity,unit_price,purchase_price,stock_deducted,purchase_item_id,str(item.get("notes", "")).strip(),position))
                         for sku, quantity in new_allocations.items():
                             stock_item = db.execute("SELECT quantity FROM inventory WHERE sku=? COLLATE NOCASE", (sku,)).fetchone()
                             available_for_order = float(stock_item["quantity"]) + old_allocations.get(sku, 0)
@@ -2143,11 +2354,22 @@ class Handler(SimpleHTTPRequestHandler):
                                 raise ValueError(f"Za mało części {sku}: dostępne {available_for_order:g}, wymagane {quantity:g}")
                         for sku, quantity in old_allocations.items():
                             db.execute("UPDATE inventory SET quantity=quantity+? WHERE sku=? COLLATE NOCASE", (quantity, sku))
+                        db.execute("DELETE FROM purchase_item_allocations WHERE order_id=?", (order_id,))
                         db.execute("DELETE FROM order_items WHERE order_id=?", (order_id,))
                         for sku, quantity in new_allocations.items():
                             db.execute("UPDATE inventory SET quantity=quantity-? WHERE sku=? COLLATE NOCASE", (quantity, sku))
-                        db.executemany("""INSERT INTO order_items(order_id,kind,name,sku,quantity,unit_price,purchase_price,stock_deducted,notes,position)
-                                          VALUES(?,?,?,?,?,?,?,?,?,?)""", prepared)
+                        for prepared_item in prepared:
+                            purchase_item_id = prepared_item[8]
+                            if purchase_item_id:
+                                source_quantity = db.execute("SELECT quantity FROM purchase_items WHERE id=?", (purchase_item_id,)).fetchone()[0]
+                                allocated_elsewhere = db.execute("SELECT COALESCE(SUM(quantity),0) FROM purchase_item_allocations WHERE purchase_item_id=?", (purchase_item_id,)).fetchone()[0]
+                                if float(allocated_elsewhere) + float(prepared_item[4]) > float(source_quantity) + 1e-9:
+                                    raise ValueError("Ilość części powiązanej z zakupem przekracza ilość z dokumentu")
+                            inserted = db.execute("""INSERT INTO order_items(order_id,kind,name,sku,quantity,unit_price,purchase_price,stock_deducted,purchase_item_id,notes,position)
+                                                     VALUES(?,?,?,?,?,?,?,?,?,?,?)""", prepared_item)
+                            if purchase_item_id:
+                                db.execute("""INSERT INTO purchase_item_allocations(purchase_item_id,order_id,order_item_id,quantity)
+                                              VALUES(?,?,?,?)""", (purchase_item_id,order_id,inserted.lastrowid,prepared_item[4]))
                         totals = db.execute("""SELECT
                             COALESCE(SUM(CASE WHEN kind='service' THEN quantity*unit_price ELSE 0 END),0),
                             COALESCE(SUM(CASE WHEN kind='part' THEN quantity*unit_price ELSE 0 END),0)

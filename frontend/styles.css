@@ -338,6 +338,29 @@ tbody tr:hover { background: #fcfcfd; }
 .purchase-item-row { padding: 7px 4px; border-bottom: 1px solid #eff0f2; }
 .purchase-item-row input { width: 100%; min-width: 0; height: 34px; border: 1px solid #dde1e6; border-radius: 7px; padding: 0 8px; background: white; font-size: 10px; outline: none; }
 .purchase-item-row .purchase-total { text-align: right; font-size: 10px; }
+.hart-import-summary { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; }
+.hart-import-summary > div { display: grid; gap: 4px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: #fafafa; }
+.hart-import-summary span, .hart-import-summary small { color: var(--muted); font-size: 9px; }
+.hart-import-summary strong { font-size: 12px; }
+.hart-import-note { padding: 11px 13px; border-radius: 8px; background: var(--accent-soft); color: #315da8; font-size: 10px; line-height: 1.45; }
+.hart-import-items { display: grid; gap: 10px; }
+.hart-import-item { padding: 13px; border: 1px solid var(--line); border-radius: 10px; }
+.hart-import-item > header { display: flex; justify-content: space-between; gap: 15px; padding-bottom: 10px; }
+.hart-import-item > header > div { display: grid; gap: 3px; }
+.hart-import-item > header > div:last-child { text-align: right; white-space: nowrap; }
+.hart-import-item header span, .hart-import-item header small { color: var(--muted); font-size: 9px; }
+.hart-import-item header strong { font-size: 11px; }
+.hart-price-row { display: flex; align-items: end; justify-content: space-between; gap: 12px; padding-top: 10px; border-top: 1px solid #eff0f2; }
+.hart-price-row label { display: grid; gap: 5px; color: var(--muted); font-size: 9px; }
+.hart-price-row input, .hart-allocation-row input, .hart-allocation-row select { height: 34px; border: 1px solid #dde1e6; border-radius: 7px; padding: 0 8px; background: white; font-size: 10px; }
+.hart-price-row input { width: 130px; }
+.hart-remaining { color: var(--muted); font-size: 10px; }
+.hart-remaining strong { color: var(--ink); }
+.hart-remaining.invalid, .hart-remaining.invalid strong { color: #c0392b; }
+.hart-allocations { display: grid; gap: 7px; margin: 10px 0 8px; }
+.hart-allocation-row { display: grid; grid-template-columns: minmax(260px,1fr) 100px 29px; gap: 7px; }
+.secondary-button.compact { min-height: 30px; padding: 0 10px; font-size: 9px; }
+.hart-non-stock { padding: 10px; border-radius: 8px; background: #fff7e8; color: #8a6116; font-size: 10px; }
 .consent-list { display: grid; gap: 8px; padding: 13px; border: 1px solid var(--line); border-radius: 9px; background: #fafafa; }
 .consent-list label { display: flex; align-items: flex-start; gap: 8px; color: #4e5969; font-size: 10px; line-height: 1.4; }
 .consent-list input { accent-color: var(--accent); margin-top: 1px; }
@@ -509,6 +532,10 @@ tbody tr:hover { background: #fcfcfd; }
   .purchase-item-row .purchase-sale { grid-column: 1 / 3; grid-row: 3; }
   .purchase-item-row .purchase-total { grid-column: 3; grid-row: 1; }
   .purchase-item-row [data-remove-purchase-item] { grid-column: 4; grid-row: 1; }
+  .hart-import-summary { grid-template-columns: 1fr; }
+  .hart-import-item > header, .hart-price-row { align-items: stretch; flex-direction: column; }
+  .hart-import-item > header > div:last-child { text-align: left; }
+  .hart-allocation-row { grid-template-columns: 1fr 80px 29px; }
 }
 @media (max-width: 680px) {
   .topbar { height: 60px; gap: 8px; }

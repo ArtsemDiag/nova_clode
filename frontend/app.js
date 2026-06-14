@@ -1,6 +1,6 @@
 const app = document.querySelector('#app');
 const modalLayer = document.querySelector('#modal-layer');
-const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, calendarMonth: null, calendarView: 'month', orderDraft: null, currentOrder: null, salesOrders: [], purchaseInventory: [], scannerStream: null, scanContext: null, scannerMonitor: null };
+const state = { auth: null, csrfToken: '', bootstrap: null, dashboard: null, adminData: null, reportData: null, reportFilters: null, reportTab: 'summary', route: 'dashboard', calendarDate: null, calendarMonth: null, calendarView: 'month', orderDraft: null, currentOrder: null, salesOrders: [], purchaseInventory: [], purchaseImport: null, scannerStream: null, scanContext: null, scannerMonitor: null };
 
 const api = async (path, options = {}) => {
   const method = options.method || 'GET';
@@ -456,7 +456,7 @@ function financeTable(items) { return `<table><thead><tr><th>Dokument</th><th>Ko
 async function renderPurchases() {
   const [items, inventory] = await Promise.all([api('/purchases'), api('/inventory')]);
   state.purchaseInventory = inventory;
-  app.innerHTML = `${pageHead('Zaopatrzenie', 'Rachunki zakupowe', 'Każdy zapisany zakup tworzy przyjęcie magazynowe.', `<button class="primary-button" data-action="purchase">＋ Dodaj zakup</button>`)}<section class="panel"><div class="table-wrap"><table><thead><tr><th>Dokument</th><th>Dostawca</th><th>Data</th><th>Status</th><th>Pozycje</th><th>Netto</th><th>Brutto</th><th></th></tr></thead><tbody>${items.map(x=>`<tr><td class="cell-title mono">${escapeHtml(x.number)}</td><td>${escapeHtml(x.supplier)}</td><td>${shortDate(x.issued_at)}</td><td>${statusBadge(x.status)}</td><td>${Number(x.item_quantity).toLocaleString('pl-PL')}</td><td class="amount">${money(x.net,x.currency)}</td><td class="amount">${money(x.gross,x.currency)}</td><td><div class="row-actions"><button class="small-button" data-view-purchase="${x.id}">Otwórz</button><button class="small-button" data-export-purchase="${x.id}">XML</button></div></td></tr>`).join('')}</tbody></table></div></section>`;
+  app.innerHTML = `${pageHead('Zaopatrzenie', 'Rachunki zakupowe', 'Każdy zapisany zakup tworzy przyjęcie magazynowe.', `<label class="secondary-button file-button">⇧ Importuj XML HART<input id="hart-purchase-file" type="file" accept=".xml,text/xml,application/xml"></label><button class="primary-button" data-action="purchase">＋ Dodaj zakup</button>`)}<section class="panel"><div class="table-wrap"><table><thead><tr><th>Dokument</th><th>Dostawca</th><th>Data</th><th>Status</th><th>Pozycje</th><th>Netto</th><th>Brutto</th><th></th></tr></thead><tbody>${items.map(x=>`<tr><td class="cell-title mono">${escapeHtml(x.number)}</td><td>${escapeHtml(x.supplier)}</td><td>${shortDate(x.issued_at)}</td><td>${statusBadge(x.status)}</td><td>${Number(x.item_quantity).toLocaleString('pl-PL')}</td><td class="amount">${money(x.net,x.currency)}</td><td class="amount">${money(x.gross,x.currency)}</td><td><div class="row-actions"><button class="small-button" data-view-purchase="${x.id}">Otwórz</button><button class="small-button" data-export-purchase="${x.id}">XML</button></div></td></tr>`).join('')}</tbody></table></div></section>`;
 }
 
 function invoiceForm() {
@@ -510,6 +510,53 @@ function recalculatePurchase() {
   const vat = Number(modalLayer.querySelector('#purchase-form [name="vat"]')?.value || 0);
   const target = modalLayer.querySelector('#purchase-live-total');
   if (target) target.innerHTML = `<span>Netto: <strong>${money(net)}</strong></span><span>Brutto: <strong>${money(net*(1+vat/100))}</strong></span>`;
+}
+
+function hartOrderOptions(orders) {
+  return `<option value="">Pozostaw na magazynie</option>${orders.map(order=>`<option value="${order.id}">${escapeHtml(`${order.number} · ${order.registration} · ${order.client_name} · ${order.status}`)}</option>`).join('')}`;
+}
+
+function hartAllocationRow(orders) {
+  return `<div class="hart-allocation-row" data-import-allocation><select class="hart-order">${hartOrderOptions(orders)}</select><input class="hart-qty" type="number" min="0" step="0.01" value="0" aria-label="Ilość do zlecenia"><button type="button" class="small-button" data-remove-hart-allocation title="Usuń przydział">×</button></div>`;
+}
+
+function hartImportForm(data) {
+  return `<form id="hart-import-form" class="stack-form">
+    <div class="hart-import-summary"><div><span>Dostawca</span><strong>${escapeHtml(data.supplier)}</strong><small>NIP ${escapeHtml(data.supplier_nip || 'brak')}</small></div><div><span>Dokument</span><strong>${escapeHtml(data.number)}</strong><small>${escapeHtml(data.issued_at)} · płatność ${escapeHtml(data.due_at)}</small></div><div><span>Wartość</span><strong>${money(data.net,data.currency)}</strong><small>Brutto ${money(data.gross,data.currency)}</small></div></div>
+    <div class="hart-import-note">Każda pozycja najpierw trafia do ewidencji zakupu. Przydzielona ilość zostanie od razu dodana do wybranego zlecenia, a pozostała część zostanie na magazynie.</div>
+    <div class="hart-import-items">${data.items.map(item=>`<article class="hart-import-item" data-import-item data-position="${item.position}" data-quantity="${item.quantity}">
+      <header><div><span class="mono">${escapeHtml(item.sku)}</span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.manufacturer_sku ? `Indeks ${item.manufacturer_sku}` : '')}${item.barcode ? ` · EAN ${escapeHtml(item.barcode)}` : ''}${item.source_wz ? ` · WZ ${escapeHtml(item.source_wz)}` : ''}</small></div><div><strong>${item.quantity} × ${money(item.unit_price)}</strong><small>Zakup ${money(item.quantity*item.unit_price)}</small></div></header>
+      ${item.stock_item ? `<div class="hart-price-row"><label>Cena sprzedaży netto<input class="hart-sale-price" type="number" min="0" step="0.01" value="${item.sale_price.toFixed(2)}"></label><div class="hart-remaining">Na magazyn po podziale: <strong data-import-remaining>${item.quantity}</strong></div></div><div class="hart-allocations">${hartAllocationRow(data.orders)}</div><button type="button" class="secondary-button compact" data-add-hart-allocation>＋ Przydziel także do innego zlecenia</button>` : '<div class="hart-non-stock">Pozycja kosztowa — nie zostanie dodana do magazynu.</div>'}
+    </article>`).join('')}</div>
+    <div class="form-footer"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button" id="confirm-hart-import">Importuj i rozdziel części</button></div>
+  </form>`;
+}
+
+function recalculateHartImport() {
+  let valid = true;
+  modalLayer.querySelectorAll('[data-import-item]').forEach(item => {
+    const total = Number(item.dataset.quantity || 0);
+    const allocated = [...item.querySelectorAll('[data-import-allocation]')].reduce((sum,row)=>sum + (row.querySelector('.hart-order').value ? Number(row.querySelector('.hart-qty').value || 0) : 0),0);
+    const remaining = total - allocated;
+    const target = item.querySelector('[data-import-remaining]');
+    if (target) { target.textContent = Math.max(0,remaining).toLocaleString('pl-PL'); target.closest('.hart-remaining').classList.toggle('invalid',remaining < -1e-9); }
+    if (remaining < -1e-9) valid = false;
+  });
+  const button = modalLayer.querySelector('#confirm-hart-import');
+  if (button) button.disabled = !valid;
+}
+
+async function importHartFile(file) {
+  try {
+    if (!file || !file.name.toLowerCase().endsWith('.xml')) throw new Error('Wybierz plik XML firmy HART');
+    const xml = await file.text();
+    const preview = await api('/purchases/import/preview',{method:'POST',body:{xml,filename:file.name}});
+    state.purchaseImport = {...preview,xml,filename:file.name};
+    openModal({title:'Import zakupów HART',eyebrow:'Podgląd i podział na zlecenia',className:'purchase-modal hart-import-modal',content:hartImportForm(state.purchaseImport)});
+    recalculateHartImport();
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 const xmlEscape = value => String(value ?? '').replace(/[<>&'\"]/g, char => ({'<':'&lt;','>':'&gt;','&':'&amp;',"'":'&apos;','\"':'&quot;'}[char]));
@@ -847,7 +894,7 @@ async function showClient(id) {
 const optionList = (values, selected) => values.map(value => `<option ${value === selected ? 'selected' : ''}>${escapeHtml(value)}</option>`).join('');
 
 function orderItemRow(item = { kind: 'service', name: '', sku: '', quantity: 1, unit_price: 0, notes: '' }) {
-  return `<div class="order-item-row" data-order-item>
+  return `<div class="order-item-row" data-order-item data-purchase-item-id="${item.purchase_item_id || ''}">
     <select class="item-kind" aria-label="Typ pozycji"><option value="service" ${item.kind === 'service' ? 'selected' : ''}>Praca</option><option value="part" ${item.kind === 'part' ? 'selected' : ''}>Część</option></select>
     <input class="item-name" value="${escapeHtml(item.name)}" placeholder="Nazwa pracy lub części">
     <input class="item-sku" value="${escapeHtml(item.sku || '')}" placeholder="SKU / nr katalogowy">
@@ -1292,6 +1339,13 @@ document.addEventListener('click', async event => {
   const printPurchaseButton = event.target.closest('[data-print-purchase]'); if (printPurchaseButton) return printPurchase(printPurchaseButton.dataset.printPurchase);
   if (event.target.closest('[data-add-purchase-item]')) { document.querySelector('#purchase-items').insertAdjacentHTML('beforeend',purchaseItemRow()); return recalculatePurchase(); }
   const removePurchaseItem = event.target.closest('[data-remove-purchase-item]'); if (removePurchaseItem) { removePurchaseItem.closest('[data-purchase-item]').remove(); return recalculatePurchase(); }
+  const addHartAllocation = event.target.closest('[data-add-hart-allocation]');
+  if (addHartAllocation) {
+    addHartAllocation.closest('[data-import-item]').querySelector('.hart-allocations').insertAdjacentHTML('beforeend',hartAllocationRow(state.purchaseImport.orders));
+    return recalculateHartImport();
+  }
+  const removeHartAllocation = event.target.closest('[data-remove-hart-allocation]');
+  if (removeHartAllocation) { removeHartAllocation.closest('[data-import-allocation]').remove(); return recalculateHartImport(); }
   const editUser = event.target.closest('[data-edit-user]');
   if (editUser) {
     const user = state.adminData.users.find(item => String(item.id) === editUser.dataset.editUser);
@@ -1376,6 +1430,11 @@ document.addEventListener('click', async event => {
 });
 
 document.addEventListener('change', async event => {
+  if (event.target.id === 'hart-purchase-file') {
+    const file = event.target.files[0];
+    event.target.value = '';
+    return importHartFile(file);
+  }
   if (event.target.matches('[data-user-role]')) {
     const form = event.target.closest('form');
     const credential = form.querySelector('[data-user-credential]');
@@ -1419,6 +1478,7 @@ document.addEventListener('change', async event => {
   if (event.target.id === 'document-file' && event.target.files[0]) processDocumentImage(event.target.files[0]);
   if (event.target.closest('[data-order-item]')) recalculateOrderItems();
   if (event.target.closest('[data-purchase-item]') || event.target.closest('#purchase-form [name="vat"]')) recalculatePurchase();
+  if (event.target.closest('[data-import-item]')) recalculateHartImport();
 });
 
 document.addEventListener('input', async event => {
@@ -1427,6 +1487,7 @@ document.addEventListener('input', async event => {
   if (event.target.id === 'stock-search') document.querySelectorAll('[data-stock-row]').forEach(x=>x.hidden=!x.dataset.search.includes(event.target.value.toLowerCase()));
   if (event.target.id === 'message-body') document.querySelector('#sms-count').textContent=event.target.value.length;
   if (event.target.closest('[data-order-item]')) recalculateOrderItems();
+  if (event.target.closest('[data-import-item]')) recalculateHartImport();
   if (event.target.id === 'orders-search') { const items=await api(`/orders?q=${encodeURIComponent(event.target.value)}`); document.querySelector('#orders-table').innerHTML=ordersTable(items); }
   if (event.target.id === 'global-search-input') {
     const result=document.querySelector('#search-results'); const q=event.target.value.trim();
@@ -1488,6 +1549,19 @@ document.addEventListener('submit', async event => {
       const result = await api('/purchases',{method:'POST',body:data});
       closeModal(); toast(result.message); await renderPurchases();
     }
+    if (event.target.id === 'hart-import-form') {
+      const decisions = [...event.target.querySelectorAll('[data-import-item]')].map(item => ({
+        position:Number(item.dataset.position),
+        sale_price:Number(item.querySelector('.hart-sale-price')?.value || 0),
+        allocations:[...item.querySelectorAll('[data-import-allocation]')].map(row=>({
+          order_id:row.querySelector('.hart-order').value,
+          quantity:Number(row.querySelector('.hart-qty').value || 0),
+        })).filter(x=>x.order_id && x.quantity>0),
+      }));
+      const result = await api('/purchases/import/commit',{method:'POST',body:{xml:state.purchaseImport.xml,decisions}});
+      state.purchaseImport = null;
+      closeModal(); toast(result.message); await loadBootstrap(); await renderPurchases();
+    }
     if (event.target.id === 'user-edit-form') {
       const data = Object.fromEntries(new FormData(event.target));
       data.active = event.target.elements.active.checked;
@@ -1518,6 +1592,7 @@ document.addEventListener('submit', async event => {
         sku: row.querySelector('.item-sku').value,
         quantity: row.querySelector('.item-qty').value,
         unit_price: row.querySelector('.item-price').value,
+        purchase_item_id: row.dataset.purchaseItemId || '',
       }));
       const result = await api(`/orders/${event.target.dataset.id}`, {method:'PATCH',body:data});
       closeModal(); toast(result.message); await navigate(state.route);
