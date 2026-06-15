@@ -42,6 +42,43 @@ PASSWORD_ITERATIONS = 310_000
 ROLE_ADMIN = "admin"
 ROLE_ADVISOR = "advisor"
 ROLE_WORKER = "worker"
+# Moduły (pozycje menu), do których administrator może indywidualnie nadać dostęp.
+# Moduł „admin" (Administracja) nie jest konfigurowalny — pozostaje wyłącznie dla roli admin.
+CONFIGURABLE_MENU = [
+    "dashboard", "orders", "calendar", "clients", "inventory",
+    "tires", "sales", "purchases", "messages", "reports",
+]
+# Domyślny zestaw modułów dla ról nie-administratorskich (preset, który admin może zmienić per użytkownik).
+ROLE_DEFAULT_MENU = {
+    ROLE_ADVISOR: ["orders", "calendar", "clients", "inventory"],
+    ROLE_WORKER: ["orders", "calendar", "clients", "inventory"],
+}
+# Mapowanie: moduł -> dozwolone (metoda, wzorzec ścieżki) punkty API.
+MODULE_ENDPOINTS = {
+    "dashboard": [("GET", r"/api/dashboard")],
+    "orders": [("GET", r"/api/orders"), ("POST", r"/api/orders"), ("GET", r"/api/orders/\d+"),
+               ("PATCH", r"/api/orders/\d+"), ("POST", r"/api/orders/\d+/photos"),
+               ("DELETE", r"/api/orders/\d+/photos/\d+"), ("GET", r"/api/order-photos/\d+"),
+               ("GET", r"/api/order-count")],
+    "calendar": [("GET", r"/api/appointments"), ("POST", r"/api/appointments")],
+    "clients": [("GET", r"/api/clients"), ("POST", r"/api/clients"), ("GET", r"/api/clients/\d+"),
+                ("PATCH", r"/api/clients/\d+"), ("POST", r"/api/vehicles"), ("PATCH", r"/api/vehicles/\d+"),
+                ("POST", r"/api/scan/document")],
+    "inventory": [("GET", r"/api/inventory"), ("POST", r"/api/inventory"), ("PATCH", r"/api/inventory/\d+")],
+    "tires": [("GET", r"/api/tires")],
+    "sales": [("GET", r"/api/invoices"), ("GET", r"/api/invoices/\d+"), ("POST", r"/api/invoices")],
+    "purchases": [("GET", r"/api/purchases"), ("GET", r"/api/purchases/\d+"), ("POST", r"/api/purchases"),
+                  ("POST", r"/api/purchases/import/preview"), ("POST", r"/api/purchases/import/commit")],
+    "messages": [("GET", r"/api/messages"), ("POST", r"/api/messages")],
+    "reports": [("GET", r"/api/admin/reports")],
+}
+# Zapisy dozwolone dla pracownika w obrębie przyznanego modułu (poza tym pracownik ma tylko odczyt).
+WORKER_WRITE_ENDPOINTS = [
+    ("PATCH", r"/api/orders/\d+"), ("POST", r"/api/orders/\d+/photos"),
+    ("DELETE", r"/api/orders/\d+/photos/\d+"),
+]
+# Punkty dostępne dla każdego zalogowanego użytkownika niezależnie od modułów.
+SHARED_ENDPOINTS = [("GET", r"/api/bootstrap"), ("GET", r"/api/search"), ("POST", r"/api/auth/logout")]
 ACTIVE_WORKER_STATUSES = ("Nowe", "Diagnostyka", "W realizacji", "Oczekuje na części")
 APP_TIMEZONE = os.environ.get("APP_TIMEZONE", "Europe/Warsaw")
 HERMES_INTEGRATION_TOKEN = os.environ.get("HERMES_INTEGRATION_TOKEN", "").strip()
@@ -64,6 +101,42 @@ def local_now():
         return datetime.now(ZoneInfo(APP_TIMEZONE)).replace(tzinfo=None)
     except Exception:
         return datetime.now()
+
+
+def local_today():
+    # Lokalna data wg APP_TIMEZONE — spójna z created_at zleceń. Na serwerze w UTC
+    # zapobiega temu, by zlecenia z późnego wieczora „znikały" z raportu i pulpitu.
+    return local_now().date()
+
+
+def page_args(query, default=100, maximum=500):
+    try:
+        limit = int(query.get("limit", [str(default)])[0])
+    except (ValueError, TypeError):
+        limit = default
+    try:
+        offset = int(query.get("offset", ["0"])[0])
+    except (ValueError, TypeError):
+        offset = 0
+    return max(1, min(limit, maximum)), max(0, offset)
+
+
+def log_audit(db, user, action, entity_type, entity_id, summary, details=None):
+    # Best-effort: zapis do dziennika nie może przerwać operacji biznesowej.
+    try:
+        db.execute(
+            """INSERT INTO audit_log(at,user_id,username,action,entity_type,entity_id,summary,details)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (
+                local_now().isoformat(timespec="seconds"),
+                (user or {}).get("id"), (user or {}).get("username", "") or "",
+                action, entity_type, entity_id,
+                str(summary or ""),
+                json.dumps(details, ensure_ascii=False) if details else None,
+            ),
+        )
+    except Exception:
+        pass
 
 
 def parse_local_datetime(value):
@@ -176,6 +249,40 @@ def session_token_hash(token):
 def worker_order_filter(alias="o"):
     placeholders = ",".join("?" for _ in ACTIVE_WORKER_STATUSES)
     return f"{alias}.employee_id=? AND {alias}.status IN ({placeholders})"
+
+
+def user_menu_list(role, menu_access):
+    # Administrator zawsze ma pełny dostęp (wszystkie moduły + Administracja).
+    if role == ROLE_ADMIN:
+        return [*CONFIGURABLE_MENU, "admin"]
+    if menu_access:
+        try:
+            stored = set(json.loads(menu_access))
+            return [module for module in CONFIGURABLE_MENU if module in stored]
+        except (ValueError, TypeError):
+            pass
+    return list(ROLE_DEFAULT_MENU.get(role, []))
+
+
+def menu_access_from_payload(role, menu_value):
+    # Administrator zawsze pełny dostęp -> brak ograniczeń (NULL).
+    if role == ROLE_ADMIN:
+        return None
+    if isinstance(menu_value, list):
+        return json.dumps(sorted({module for module in menu_value if module in CONFIGURABLE_MENU}))
+    return json.dumps(list(ROLE_DEFAULT_MENU.get(role, [])))
+
+
+def endpoint_module(path, method):
+    for module, rules in MODULE_ENDPOINTS.items():
+        for allowed_method, pattern in rules:
+            if allowed_method == method and re.fullmatch(pattern, path):
+                return module
+    return None
+
+
+def matches_endpoint(rules, path, method):
+    return any(allowed_method == method and re.fullmatch(pattern, path) for allowed_method, pattern in rules)
 
 
 def worker_order_params(user):
@@ -793,6 +900,33 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS notification_deliveries_order_rule
                 ON notification_deliveries(order_id,rule_key,sent_at);
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT NOT NULL,
+                user_id INTEGER,
+                username TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                entity_type TEXT NOT NULL DEFAULT '',
+                entity_id INTEGER,
+                summary TEXT NOT NULL DEFAULT '',
+                details TEXT
+            );
+            CREATE INDEX IF NOT EXISTS audit_log_at ON audit_log(at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS audit_log_entity ON audit_log(entity_type, entity_id);
+            -- Indeksy wydajnościowe dla najczęstszych filtrów i złączeń.
+            CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
+            CREATE INDEX IF NOT EXISTS orders_client ON orders(client_id);
+            CREATE INDEX IF NOT EXISTS orders_vehicle ON orders(vehicle_id);
+            CREATE INDEX IF NOT EXISTS orders_employee ON orders(employee_id);
+            CREATE INDEX IF NOT EXISTS orders_created ON orders(created_at);
+            CREATE INDEX IF NOT EXISTS order_items_order ON order_items(order_id);
+            CREATE INDEX IF NOT EXISTS appointments_start ON appointments(starts_at);
+            CREATE INDEX IF NOT EXISTS appointments_employee ON appointments(employee_id);
+            CREATE INDEX IF NOT EXISTS vehicles_client ON vehicles(client_id);
+            CREATE INDEX IF NOT EXISTS order_photos_order ON order_photos(order_id);
+            CREATE INDEX IF NOT EXISTS purchase_items_purchase ON purchase_items(purchase_id);
+            CREATE INDEX IF NOT EXISTS invoices_client ON invoices(client_id);
+            CREATE INDEX IF NOT EXISTS tires_location ON tires(location);
             """
         )
         user_table_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='app_users'").fetchone()[0]
@@ -843,10 +977,17 @@ def init_db():
             "release_notes": "TEXT DEFAULT ''",
             "closed_at": "TEXT",
             "updated_at": "TEXT",
+            "archived": "INTEGER NOT NULL DEFAULT 0",
         }
         for column, definition in migrations.items():
             if column not in existing_columns:
                 db.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
+        for table in ("clients", "vehicles"):
+            cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            if "archived" not in cols:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        db.execute("CREATE INDEX IF NOT EXISTS orders_archived ON orders(archived)")
+        db.execute("CREATE INDEX IF NOT EXISTS clients_archived ON clients(archived)")
         db.execute("""UPDATE orders SET closed_at=COALESCE(closed_at,created_at)
                       WHERE status IN ('Zakończone','Anulowane') AND closed_at IS NULL""")
         db.execute("UPDATE orders SET updated_at=COALESCE(updated_at,created_at,CURRENT_TIMESTAMP)")
@@ -854,6 +995,9 @@ def init_db():
             id,enabled,telegram_target,due_soon_hours,diagnostic_stale_hours,parts_stale_hours,
             general_stale_hours,ready_pickup_hours,cooldown_hours,quiet_start,quiet_end
         ) VALUES(1,0,'telegram',4,4,24,8,4,12,'19:00','07:00')""")
+        app_user_columns = {row[1] for row in db.execute("PRAGMA table_info(app_users)")}
+        if "menu_access" not in app_user_columns:
+            db.execute("ALTER TABLE app_users ADD COLUMN menu_access TEXT")
         vehicle_columns = {row[1] for row in db.execute("PRAGMA table_info(vehicles)")}
         if "engine_capacity" not in vehicle_columns:
             db.execute("ALTER TABLE vehicles ADD COLUMN engine_capacity INTEGER")
@@ -1013,7 +1157,21 @@ def seed_order_items(db):
         )
 
 
-def joined_orders(db, where="", params=()):
+def joined_orders(db, where="", params=(), include_archived=False, limit=None, offset=0):
+    conditions = []
+    body = where.strip()
+    if body.upper().startswith("WHERE"):
+        body = body[5:].strip()
+        if body:
+            conditions.append(f"({body})")
+    if not include_archived:
+        conditions.append("o.archived=0")
+    where_sql = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    query_params = list(params)
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT ? OFFSET ?"
+        query_params = [*query_params, int(limit), int(offset)]
     return rows(db, f"""
         SELECT o.*, c.name client_name, c.phone client_phone, c.email client_email,
                c.company client_company, c.nip client_nip,
@@ -1024,15 +1182,15 @@ def joined_orders(db, where="", params=()):
         JOIN clients c ON c.id=o.client_id
         JOIN vehicles v ON v.id=o.vehicle_id
         LEFT JOIN employees e ON e.id=o.employee_id
-        {where} ORDER BY CASE o.priority WHEN 'Pilny' THEN 0 WHEN 'Wysoki' THEN 1 ELSE 2 END,
-                 o.due_at IS NULL, o.due_at, o.id DESC
-    """, params)
+        {where_sql} ORDER BY CASE o.priority WHEN 'Pilny' THEN 0 WHEN 'Wysoki' THEN 1 ELSE 2 END,
+                 o.due_at IS NULL, o.due_at, o.id DESC{limit_sql}
+    """, query_params)
 
 
 def save_purchase(db, data):
     number = str(data.get("number") or "").strip()
     supplier = re.sub(r"\s+", " ", str(data.get("supplier") or "").strip())
-    issued_at = str(data.get("issued_at") or date.today())[:10]
+    issued_at = str(data.get("issued_at") or local_today())[:10]
     due_at = str(data.get("due_at") or issued_at)[:10]
     date.fromisoformat(issued_at)
     date.fromisoformat(due_at)
@@ -1071,6 +1229,9 @@ def save_purchase(db, data):
             allocated_quantity = float(allocation.get("quantity") or 0)
             if not order_id or allocated_quantity <= 0:
                 continue
+            if abs(allocated_quantity - round(allocated_quantity)) > 1e-9:
+                raise ValueError(f"Ilość części „{name}” przydzielona do zlecenia musi być liczbą całkowitą")
+            allocated_quantity = float(round(allocated_quantity))
             if not stock_item:
                 raise ValueError(f"Pozycji „{name}” nie można dodać do zlecenia jako części")
             order = db.execute("SELECT id,status FROM orders WHERE id=?", (order_id,)).fetchone()
@@ -1258,7 +1419,7 @@ class Handler(SimpleHTTPRequestHandler):
         if not token:
             return None
         with connection() as db:
-            session = db.execute("""SELECT s.csrf_token,s.expires_at,u.id,u.username,u.display_name,u.role,u.employee_id,u.active
+            session = db.execute("""SELECT s.csrf_token,s.expires_at,u.id,u.username,u.display_name,u.role,u.employee_id,u.active,u.menu_access
                                     FROM app_sessions s JOIN app_users u ON u.id=s.user_id
                                     WHERE s.token_hash=? AND datetime(s.expires_at)>datetime('now')""", (session_token_hash(token),)).fetchone()
             if not session or not session["active"]:
@@ -1278,31 +1439,16 @@ class Handler(SimpleHTTPRequestHandler):
                 return None
         if user["role"] == ROLE_ADMIN:
             return user
-        allowed = False
-        operational_get = (
-            path in {"/api/bootstrap", "/api/order-count", "/api/orders", "/api/appointments", "/api/clients", "/api/inventory", "/api/search"}
-            or bool(re.fullmatch(r"/api/orders/\d+", path))
-            or bool(re.fullmatch(r"/api/clients/\d+", path))
-            or bool(re.fullmatch(r"/api/order-photos/\d+", path))
-        )
-        if user["role"] == ROLE_ADVISOR:
-            if method == "GET":
-                allowed = operational_get
-            elif method == "POST":
-                allowed = path in {"/api/auth/logout", "/api/clients", "/api/vehicles", "/api/orders", "/api/appointments", "/api/inventory", "/api/scan/document"} or bool(re.fullmatch(r"/api/orders/\d+/photos", path))
-            elif method == "PATCH":
-                allowed = bool(re.fullmatch(r"/api/orders/\d+", path) or re.fullmatch(r"/api/inventory/\d+", path))
-            elif method == "DELETE":
-                allowed = bool(re.fullmatch(r"/api/orders/\d+/photos/\d+", path))
-        elif user["role"] == ROLE_WORKER:
-            if method == "GET":
-                allowed = operational_get
-            elif method == "POST":
-                allowed = path == "/api/auth/logout" or bool(re.fullmatch(r"/api/orders/\d+/photos", path))
-            elif method == "PATCH":
-                allowed = bool(re.fullmatch(r"/api/orders/\d+", path))
-            elif method == "DELETE":
-                allowed = bool(re.fullmatch(r"/api/orders/\d+/photos/\d+", path))
+        # Punkty wspólne (działanie aplikacji) — dostępne dla każdego zalogowanego użytkownika.
+        if matches_endpoint(SHARED_ENDPOINTS, path, method):
+            return user
+        # Dostęp do modułu wynika z indywidualnego zestawu menu (preset roli + zmiany administratora).
+        module = endpoint_module(path, method)
+        menu = set(user_menu_list(user["role"], user.get("menu_access")))
+        allowed = bool(module) and module in menu
+        # Pracownik w obrębie przyznanego modułu ma odczyt oraz wąski zestaw zapisów (status, zdjęcia).
+        if allowed and user["role"] == ROLE_WORKER and method != "GET":
+            allowed = matches_endpoint(WORKER_WRITE_ENDPOINTS, path, method)
         if not allowed:
             self.json_response({"error": "Brak uprawnień do tej operacji", "code": "FORBIDDEN"}, HTTPStatus.FORBIDDEN)
             return None
@@ -1392,7 +1538,7 @@ class Handler(SimpleHTTPRequestHandler):
             user = self.current_user()
             if not user:
                 return self.json_response({"error": "Wymagane jest zalogowanie", "code": "AUTH_REQUIRED"}, HTTPStatus.UNAUTHORIZED)
-            return self.json_response({"user": {key: user[key] for key in ("id", "username", "display_name", "role", "employee_id")}, "csrf_token": user["csrf_token"]})
+            return self.json_response({"user": {**{key: user[key] for key in ("id", "username", "display_name", "role", "employee_id")}, "menu": user_menu_list(user["role"], user.get("menu_access"))}, "csrf_token": user["csrf_token"]})
         if parsed.path == "/api/integrations/hermes/notifications":
             if not self.require_hermes_token():
                 return
@@ -1469,7 +1615,7 @@ class Handler(SimpleHTTPRequestHandler):
             expires_at = (datetime.now() + timedelta(hours=SESSION_HOURS)).isoformat(timespec="seconds")
             db.execute("DELETE FROM app_sessions WHERE user_id=? OR datetime(expires_at)<=datetime('now')", (user["id"],))
             db.execute("INSERT INTO app_sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)", (session_token_hash(token), user["id"], csrf, expires_at))
-            payload = {"user": {key: user[key] for key in ("id", "username", "display_name", "role", "employee_id")}, "csrf_token": csrf}
+            payload = {"user": {**{key: user[key] for key in ("id", "username", "display_name", "role", "employee_id")}, "menu": user_menu_list(user["role"], user["menu_access"])}, "csrf_token": csrf}
             return self.commit_response(db, payload, extra_headers={"Set-Cookie": self.session_cookie(token)})
 
     def logout(self):
@@ -1615,7 +1761,7 @@ class Handler(SimpleHTTPRequestHandler):
         with connection() as db:
             user = self.current_user()
             if path == "/api/admin/reports":
-                today = date.today()
+                today = local_today()
                 default_from = today.replace(day=1)
                 try:
                     date_from = date.fromisoformat(query.get("from", [str(default_from)])[0])
@@ -1699,12 +1845,23 @@ class Handler(SimpleHTTPRequestHandler):
                     "parts": part_rows, "services": service_rows,
                 })
             if path == "/api/admin/users":
-                return self.json_response(rows(db, """
-                    SELECT u.id,u.username,u.display_name,u.role,u.employee_id,u.active,u.created_at,
+                user_rows = rows(db, """
+                    SELECT u.id,u.username,u.display_name,u.role,u.employee_id,u.active,u.created_at,u.menu_access,
                            e.name employee_name
                     FROM app_users u LEFT JOIN employees e ON e.id=u.employee_id
                     ORDER BY u.display_name,u.username
-                """))
+                """)
+                for item in user_rows:
+                    item["menu"] = user_menu_list(item["role"], item.pop("menu_access", None))
+                return self.json_response(user_rows)
+            if path == "/api/admin/audit":
+                try:
+                    limit = max(1, min(int(query.get("limit", ["200"])[0]), 1000))
+                except ValueError:
+                    limit = 200
+                entries = rows(db, """SELECT id,at,username,action,entity_type,entity_id,summary
+                                       FROM audit_log ORDER BY at DESC,id DESC LIMIT ?""", (limit,))
+                return self.json_response(entries)
             if path == "/api/admin/notification-settings":
                 settings = notification_settings(db)
                 settings["recent_deliveries"] = rows(db, """SELECT nd.sent_at,nd.rule_key,nd.target,o.number,o.title
@@ -1729,27 +1886,27 @@ class Handler(SimpleHTTPRequestHandler):
                                                 WHERE {active_filter} ORDER BY c.name""", active_params),
                         "vehicles": rows(db, f"""SELECT DISTINCT v.* FROM vehicles v JOIN orders o ON o.vehicle_id=v.id
                                                  WHERE {active_filter} ORDER BY v.registration""", active_params),
-                        "today": str(date.today()),
+                        "today": str(local_today()),
                     })
                 return self.json_response({
                     "employees": rows(db, "SELECT * FROM employees ORDER BY name"),
-                    "clients": rows(db, "SELECT * FROM clients ORDER BY name"),
-                    "vehicles": rows(db, "SELECT * FROM vehicles ORDER BY registration"),
-                    "today": str(date.today()),
+                    "clients": rows(db, "SELECT * FROM clients WHERE archived=0 ORDER BY name"),
+                    "vehicles": rows(db, "SELECT * FROM vehicles WHERE archived=0 ORDER BY registration"),
+                    "today": str(local_today()),
                 })
             if path == "/api/dashboard":
-                today = str(date.today())
+                today = str(local_today())
                 active = db.execute("SELECT COUNT(*) FROM orders WHERE status NOT IN ('Zakończone','Anulowane')").fetchone()[0]
                 ready = db.execute("SELECT COUNT(*) FROM orders WHERE status='Gotowe do odbioru'").fetchone()[0]
                 revenue = db.execute("SELECT COALESCE(SUM(net * (1 + vat/100)),0) FROM invoices WHERE issued_at=?", (today,)).fetchone()[0]
                 overdue = db.execute("SELECT COALESCE(SUM(net * (1 + vat/100)),0) FROM invoices WHERE status='Po terminie'").fetchone()[0]
-                low = db.execute("SELECT COUNT(*) FROM inventory WHERE quantity-reserved <= min_quantity").fetchone()[0]
+                low = db.execute("SELECT COUNT(*) FROM inventory WHERE quantity <= min_quantity").fetchone()[0]
                 appointments = calendar_events(db, today)
                 recent = joined_orders(db, "WHERE substr(o.created_at,1,10) >= date('now','-14 day')")[:6]
                 statuses = rows(db, "SELECT status label, COUNT(*) value FROM orders GROUP BY status ORDER BY value DESC")
                 return self.json_response({"kpis": {"active": active, "ready": ready, "revenue": revenue, "overdue": overdue, "low_stock": low}, "appointments": appointments, "orders": recent, "statuses": statuses})
             if path == "/api/order-count":
-                clauses = ["o.status NOT IN ('Zakończone','Anulowane')"]
+                clauses = ["o.archived=0", "o.status NOT IN ('Zakończone','Anulowane')"]
                 params = []
                 if user["role"] == ROLE_WORKER:
                     clauses.append(worker_order_filter("o"))
@@ -1761,6 +1918,7 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/orders":
                 q = query.get("q", [""])[0].strip()
                 status = query.get("status", [""])[0]
+                show_archived = query.get("archived", ["0"])[0] == "1"
                 clauses, params = [], []
                 if q:
                     clauses.append("(o.number LIKE ? OR c.name LIKE ? OR v.registration LIKE ? OR o.title LIKE ?)")
@@ -1768,11 +1926,14 @@ class Handler(SimpleHTTPRequestHandler):
                 if status:
                     clauses.append("o.status=?")
                     params.append(status)
+                if show_archived:
+                    clauses.append("o.archived=1")
                 if user["role"] == ROLE_WORKER:
                     clauses.append(worker_order_filter("o"))
                     params.extend(worker_order_params(user))
                 where = "WHERE " + " AND ".join(clauses) if clauses else ""
-                result = joined_orders(db, where, params)
+                limit, offset = page_args(query)
+                result = joined_orders(db, where, params, include_archived=show_archived, limit=limit, offset=offset)
                 if user["role"] == ROLE_WORKER:
                     for item in result:
                         for key in ("labor_net", "parts_net", "net_total"):
@@ -1789,7 +1950,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if user["role"] == ROLE_WORKER:
                     clauses.append(worker_order_filter("o"))
                     params.extend(worker_order_params(user))
-                order_list = joined_orders(db, "WHERE " + " AND ".join(clauses), params)
+                order_list = joined_orders(db, "WHERE " + " AND ".join(clauses), params, include_archived=True)
                 if not order_list:
                     return self.json_response({"error": "Nie znaleziono zlecenia"}, 404)
                 order = order_list[0]
@@ -1802,6 +1963,9 @@ class Handler(SimpleHTTPRequestHandler):
                     for item in order["items"]:
                         item.pop("unit_price", None)
                         item.pop("purchase_price", None)
+                else:
+                    order["history"] = rows(db, """SELECT at,username,action,summary FROM audit_log
+                                                    WHERE entity_type='order' AND entity_id=? ORDER BY at,id""", (order_id,))
                 return self.json_response(order)
             if path == "/api/clients":
                 if user["role"] == ROLE_WORKER:
@@ -1813,6 +1977,8 @@ class Handler(SimpleHTTPRequestHandler):
                         WHERE {active_filter} GROUP BY c.id ORDER BY c.name
                     """, worker_order_params(user))
                     return self.json_response(result)
+                show_archived = query.get("archived", ["0"])[0] == "1"
+                limit, offset = page_args(query)
                 result = rows(db, """
                     SELECT c.*,
                            (SELECT COUNT(*) FROM vehicles v WHERE v.client_id=c.id) vehicle_count,
@@ -1822,8 +1988,8 @@ class Handler(SimpleHTTPRequestHandler):
                                FROM orders o
                                WHERE o.client_id=c.id AND o.status='Zakończone'
                            ),0) lifetime_value
-                    FROM clients c ORDER BY c.name
-                """)
+                    FROM clients c WHERE c.archived=? ORDER BY c.name LIMIT ? OFFSET ?
+                """, (1 if show_archived else 0, limit, offset))
                 return self.json_response(result)
             if path.startswith("/api/clients/"):
                 tail = path.rsplit("/", 1)[1]
@@ -1866,7 +2032,7 @@ class Handler(SimpleHTTPRequestHandler):
                         return self.json_response({"error": "Zakres terminarza może obejmować maksymalnie 63 dni"}, 400)
                     data = calendar_events_range(db, start_day, end_day, employee_id, user["role"] == ROLE_WORKER)
                     return self.json_response(data)
-                day = query.get("date", [str(date.today())])[0]
+                day = query.get("date", [str(local_today())])[0]
                 try:
                     date.fromisoformat(day)
                 except ValueError:
@@ -1874,10 +2040,11 @@ class Handler(SimpleHTTPRequestHandler):
                 data = calendar_events(db, day, employee_id, user["role"] == ROLE_WORKER)
                 return self.json_response(data)
             if path == "/api/inventory":
+                limit, offset = page_args(query)
                 if user["role"] == ROLE_WORKER:
-                    return self.json_response(rows(db, """SELECT id,sku,name,category,warehouse,location,quantity,reserved,min_quantity,
-                                                           quantity-reserved available,barcode FROM inventory ORDER BY name"""))
-                return self.json_response(rows(db, "SELECT *, quantity-reserved available, ROUND((sale_price-purchase_price)/NULLIF(purchase_price,0)*100,1) markup FROM inventory ORDER BY name"))
+                    return self.json_response(rows(db, """SELECT id,sku,name,category,warehouse,location,quantity,min_quantity,
+                                                           quantity available,barcode FROM inventory ORDER BY name LIMIT ? OFFSET ?""", (limit, offset)))
+                return self.json_response(rows(db, "SELECT *, quantity available, ROUND((sale_price-purchase_price)/NULLIF(purchase_price,0)*100,1) markup FROM inventory ORDER BY name LIMIT ? OFFSET ?", (limit, offset)))
             if path == "/api/tires":
                 return self.json_response(rows(db, """
                     SELECT t.*, c.name client_name, c.phone, v.registration, v.make, v.model
@@ -1953,17 +2120,18 @@ class Handler(SimpleHTTPRequestHandler):
                                               WHERE {active_filter} AND (o.number LIKE ? OR o.title LIKE ?) LIMIT 5""", [*base_params, like, like]):
                         results.append({**item, "type": "Zlecenie", "route": f"orders/{item['id']}"})
                     return self.json_response(results)
-                for item in rows(db, "SELECT id, name title, phone subtitle FROM clients WHERE name LIKE ? OR phone LIKE ? LIMIT 5", (like, like)):
+                for item in rows(db, "SELECT id, name title, phone subtitle FROM clients WHERE archived=0 AND (name LIKE ? OR phone LIKE ?) LIMIT 5", (like, like)):
                     results.append({**item, "type": "Klient", "route": "clients"})
-                for item in rows(db, "SELECT id, registration title, make||' '||model subtitle FROM vehicles WHERE registration LIKE ? OR vin LIKE ? LIMIT 5", (like, like)):
+                for item in rows(db, "SELECT id, registration title, make||' '||model subtitle FROM vehicles WHERE archived=0 AND (registration LIKE ? OR vin LIKE ?) LIMIT 5", (like, like)):
                     results.append({**item, "type": "Pojazd", "route": "clients"})
-                for item in rows(db, "SELECT id, number title, title subtitle FROM orders WHERE number LIKE ? OR title LIKE ? LIMIT 5", (like, like)):
+                for item in rows(db, "SELECT id, number title, title subtitle FROM orders WHERE archived=0 AND (number LIKE ? OR title LIKE ?) LIMIT 5", (like, like)):
                     results.append({**item, "type": "Zlecenie", "route": f"orders/{item['id']}"})
                 return self.json_response(results)
         return self.json_response({"error": "Nieznany endpoint"}, 404)
 
     def api_post(self, path, data):
         with connection() as db:
+            actor = self.current_user()
             try:
                 if path == "/api/admin/users":
                     username = str(data.get("username", "")).strip().lower()
@@ -1983,8 +2151,10 @@ class Handler(SimpleHTTPRequestHandler):
                         raise ValueError("Nie znaleziono pracownika")
                     if role == ROLE_WORKER and not employee_id:
                         raise ValueError("Konto pracownika musi być powiązane z kartą pracownika")
-                    cur = db.execute("""INSERT INTO app_users(username,password_hash,display_name,role,employee_id)
-                                      VALUES(?,?,?,?,?)""", (username, password_hash(password), display_name, role, employee_id))
+                    menu_access = menu_access_from_payload(role, data.get("menu"))
+                    cur = db.execute("""INSERT INTO app_users(username,password_hash,display_name,role,employee_id,menu_access)
+                                      VALUES(?,?,?,?,?,?)""", (username, password_hash(password), display_name, role, employee_id, menu_access))
+                    log_audit(db, actor, "user.create", "user", cur.lastrowid, f"Utworzono konto {username} ({role})")
                     return self.commit_response(db, {"id": cur.lastrowid, "message": "Użytkownik został utworzony"}, 201)
                 if path == "/api/admin/employees":
                     name = re.sub(r"\s+", " ", str(data.get("name", "")).strip())
@@ -1999,6 +2169,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if hourly_rate < 0 or not 0 <= labor_commission <= 100:
                         raise ValueError("Stawka i premia muszą być prawidłowymi wartościami dodatnimi")
                     cur = db.execute("INSERT INTO employees(name,role,color,hourly_rate,labor_commission) VALUES(?,?,?,?,?)", (name, job_role, color.lower(), hourly_rate, labor_commission))
+                    log_audit(db, actor, "employee.create", "employee", cur.lastrowid, f"Dodano pracownika {name}")
                     return self.commit_response(db, {"id": cur.lastrowid, "message": "Pracownik został dodany"}, 201)
                 if path == "/api/clients":
                     name = re.sub(r"\s+", " ", str(data["name"]).strip())
@@ -2063,6 +2234,7 @@ class Handler(SimpleHTTPRequestHandler):
                             vin, int(data.get("engine_capacity") or 0) or None, int(data.get("mileage") or 0)
                         ))
                         vehicle_id = vehicle.lastrowid
+                    log_audit(db, actor, "client.create", "client", client_id, f"Dodano klienta {name}")
                     return self.commit_response(db, {"id": client_id, "vehicle_id": vehicle_id, "message": "Klient został dodany"}, 201)
                 if path == "/api/vehicles":
                     client_id = int(data["client_id"])
@@ -2123,6 +2295,7 @@ class Handler(SimpleHTTPRequestHandler):
                         except sqlite3.IntegrityError:
                             if attempt == 5:
                                 raise
+                    log_audit(db, actor, "order.create", "order", cur.lastrowid, f"Utworzono zlecenie {number}")
                     return self.commit_response(db, {"id": cur.lastrowid, "number": number, "message": "Zlecenie utworzone"}, 201)
                 if path == "/api/appointments":
                     cur = db.execute("""INSERT INTO appointments(client_id,vehicle_id,employee_id,title,starts_at,ends_at,status,notes)
@@ -2140,7 +2313,7 @@ class Handler(SimpleHTTPRequestHandler):
                         order = db.execute("SELECT client_id,labor_net+parts_net net FROM orders WHERE id=?", (order_id,)).fetchone()
                         if not order or order["client_id"] != client_id:
                             raise ValueError("Wybrane zlecenie nie należy do klienta")
-                    issued_at = str(data.get("issued_at") or date.today())[:10]
+                    issued_at = str(data.get("issued_at") or local_today())[:10]
                     due_at = str(data.get("due_at") or issued_at)[:10]
                     date.fromisoformat(issued_at)
                     date.fromisoformat(due_at)
@@ -2160,6 +2333,7 @@ class Handler(SimpleHTTPRequestHandler):
                         number,client_id,order_id,kind,issued_at,due_at,net,vat,
                         str(data.get("status") or "Do zapłaty"),str(data.get("currency") or "PLN"),
                     ))
+                    log_audit(db, actor, "invoice.create", "invoice", cur.lastrowid, f"Wystawiono dokument {number} ({kind})")
                     return self.commit_response(db, {"id": cur.lastrowid, "number": number, "message": "Dokument sprzedaży został wystawiony"}, 201)
                 if path == "/api/purchases/import/preview":
                     parsed = parse_hart_purchase_xml(data.get("xml"))
@@ -2186,9 +2360,11 @@ class Handler(SimpleHTTPRequestHandler):
                     parsed["status"] = "Zaksięgowana"
                     parsed["notes"] = f"Import XML HART" + (f" · sprzedaż {parsed['sale_at']}" if parsed["sale_at"] else "")
                     result = save_purchase(db, parsed)
+                    log_audit(db, actor, "purchase.import", "purchase", result.get("id"), f"Import XML HART {parsed.get('number','')}, netto {result.get('net')}")
                     return self.commit_response(db, result, 201)
                 if path == "/api/purchases":
                     result = save_purchase(db, data)
+                    log_audit(db, actor, "purchase.create", "purchase", result.get("id"), f"Zakup {data.get('number','')}, netto {result.get('net')}")
                     return self.commit_response(db, result, 201)
                 if path == "/api/messages":
                     cur = db.execute("INSERT INTO messages(client_id,phone,body,kind,status,sent_at) VALUES(?,?,?,?,?,?)", (
@@ -2215,6 +2391,7 @@ class Handler(SimpleHTTPRequestHandler):
                         values["min_quantity"], values["purchase_price"], values["sale_price"],
                         str(data.get("barcode", "")).strip(),
                     ))
+                    log_audit(db, actor, "inventory.create", "inventory", cur.lastrowid, f"Dodano pozycję magazynową {sku}")
                     return self.commit_response(db, {"id": cur.lastrowid, "message": "Pozycja magazynowa została dodana"}, 201)
             except DataConflict as exc:
                 db.rollback()
@@ -2288,6 +2465,14 @@ class Handler(SimpleHTTPRequestHandler):
                         active_admins = db.execute("SELECT COUNT(*) FROM app_users WHERE role=? AND active=1", (ROLE_ADMIN,)).fetchone()[0]
                         if active_admins <= 1:
                             raise ValueError("Nie można wyłączyć ani zmienić roli ostatniego administratora")
+                    # Aktualizacja dostępu do menu (modułów).
+                    if new_role == ROLE_ADMIN:
+                        if current["role"] != ROLE_ADMIN:
+                            updates["menu_access"] = None
+                    elif "menu" in data:
+                        updates["menu_access"] = menu_access_from_payload(new_role, data.get("menu"))
+                    elif "role" in updates and updates["role"] != current["role"]:
+                        updates["menu_access"] = menu_access_from_payload(new_role, None)
                     if data.get("password"):
                         password = str(data["password"])
                         if not valid_credential(password, new_role):
@@ -2299,7 +2484,51 @@ class Handler(SimpleHTTPRequestHandler):
                     db.execute(f"UPDATE app_users SET {', '.join(f'{key}=?' for key in updates)} WHERE id=?", [*updates.values(), user_id])
                     if "password_hash" in updates or not new_active:
                         db.execute("DELETE FROM app_sessions WHERE user_id=?", (user_id,))
+                    changed = []
+                    if "role" in updates and updates["role"] != current["role"]:
+                        changed.append(f"rola {current['role']}→{updates['role']}")
+                    if "active" in updates:
+                        changed.append("konto aktywne" if updates["active"] else "konto zablokowane")
+                    if "menu_access" in updates:
+                        changed.append("dostęp do menu")
+                    if "password_hash" in updates:
+                        changed.append("reset hasła/PIN")
+                    if "display_name" in updates:
+                        changed.append("nazwa")
+                    if "employee_id" in updates:
+                        changed.append("powiązanie z pracownikiem")
+                    log_audit(db, user, "user.update", "user", user_id, f"{current['username']}: " + ("; ".join(changed) or "aktualizacja"))
                     return self.commit_response(db, {"message": "Użytkownik został zaktualizowany"})
+                if path.startswith("/api/clients/"):
+                    tail = path.rsplit("/", 1)[1]
+                    if not tail.isdigit():
+                        raise ValueError("Nie znaleziono klienta")
+                    client_id = int(tail)
+                    row = db.execute("SELECT id,name,archived FROM clients WHERE id=?", (client_id,)).fetchone()
+                    if not row:
+                        raise ValueError("Nie znaleziono klienta")
+                    if "archived" not in data:
+                        raise ValueError("Brak danych do aktualizacji")
+                    archived = 1 if data["archived"] in (True, 1, "1", "true", "on") else 0
+                    db.execute("UPDATE clients SET archived=? WHERE id=?", (archived, client_id))
+                    log_audit(db, user, "client.archive" if archived else "client.restore", "client", client_id,
+                              ("Zarchiwizowano" if archived else "Przywrócono") + f" klienta {row['name']}")
+                    return self.commit_response(db, {"message": "Klient zarchiwizowany" if archived else "Klient przywrócony"})
+                if path.startswith("/api/vehicles/"):
+                    tail = path.rsplit("/", 1)[1]
+                    if not tail.isdigit():
+                        raise ValueError("Nie znaleziono pojazdu")
+                    vehicle_id = int(tail)
+                    row = db.execute("SELECT id,registration,archived FROM vehicles WHERE id=?", (vehicle_id,)).fetchone()
+                    if not row:
+                        raise ValueError("Nie znaleziono pojazdu")
+                    if "archived" not in data:
+                        raise ValueError("Brak danych do aktualizacji")
+                    archived = 1 if data["archived"] in (True, 1, "1", "true", "on") else 0
+                    db.execute("UPDATE vehicles SET archived=? WHERE id=?", (archived, vehicle_id))
+                    log_audit(db, user, "vehicle.archive" if archived else "vehicle.restore", "vehicle", vehicle_id,
+                              ("Zarchiwizowano" if archived else "Przywrócono") + f" pojazd {row['registration']}")
+                    return self.commit_response(db, {"message": "Pojazd zarchiwizowany" if archived else "Pojazd przywrócony"})
                 if path.startswith("/api/admin/employees/"):
                     employee_id = int(path.rsplit("/", 1)[1])
                     if not db.execute("SELECT 1 FROM employees WHERE id=?", (employee_id,)).fetchone():
@@ -2325,6 +2554,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if not updates:
                         raise ValueError("Brak danych do aktualizacji")
                     db.execute(f"UPDATE employees SET {', '.join(f'{key}=?' for key in updates)} WHERE id=?", [*updates.values(), employee_id])
+                    log_audit(db, user, "employee.update", "employee", employee_id, "; ".join(updates.keys()) or "aktualizacja")
                     return self.commit_response(db, {"message": "Pracownik został zaktualizowany"})
                 if path.startswith("/api/orders/"):
                     order_id = int(path.rsplit("/", 1)[1])
@@ -2336,13 +2566,16 @@ class Handler(SimpleHTTPRequestHandler):
                     current_status = db.execute(order_sql, order_params).fetchone()
                     if not current_status:
                         raise ValueError("Nie znaleziono zlecenia")
-                    if (user["role"] != ROLE_ADMIN and current_status["status"] == "Zakończone"
-                            and "status" in data and data["status"] != "Zakończone"):
-                        raise ValueError("Tylko administrator może ponownie otworzyć zakończone zlecenie")
+                    # Zlecenie gotowe do odbioru lub zakończone może zmieniać wyłącznie administrator
+                    # (z wyjątkiem samego zarchiwizowania/przywrócenia przez doradcę).
+                    only_archive = set(data.keys()) <= {"archived"}
+                    if user["role"] != ROLE_ADMIN and current_status["status"] in ("Gotowe do odbioru", "Zakończone") and not only_archive:
+                        raise ValueError("Tylko administrator może zmieniać zlecenie gotowe do odbioru lub zakończone")
                     allowed = {"status"} if user["role"] == ROLE_WORKER else {
                             "client_id", "vehicle_id", "employee_id", "title", "description", "status", "priority", "due_at",
                             "intake_mileage", "fuel_level", "keys_count", "documents", "vehicle_condition", "customer_request",
                             "consent_work", "consent_test_drive", "consent_price_change", "consent_pickup", "released_at", "release_notes",
+                            "archived",
                         }
                     if user["role"] == ROLE_WORKER and data.get("status") not in (*ACTIVE_WORKER_STATUSES, "Gotowe do odbioru"):
                         raise ValueError("Pracownik może ustawić tylko aktywny status lub oznaczyć pojazd jako gotowy")
@@ -2354,7 +2587,7 @@ class Handler(SimpleHTTPRequestHandler):
                             value = int(value or 0)
                         if key == "employee_id":
                             value = int(value) if value else None
-                        if key in {"consent_work", "consent_test_drive", "consent_price_change", "consent_pickup"}:
+                        if key in {"consent_work", "consent_test_drive", "consent_price_change", "consent_pickup", "archived"}:
                             value = 1 if value in (True, 1, "1", "true", "on") else 0
                         fields.append((key, value))
                     if "client_id" in data or "vehicle_id" in data:
@@ -2393,6 +2626,11 @@ class Handler(SimpleHTTPRequestHandler):
                             purchase_item_id = int(item.get("purchase_item_id") or 0) or None
                             if quantity <= 0 or unit_price < 0:
                                 raise ValueError("Ilość musi być dodatnia, a cena nie może być ujemna")
+                            # Części wydawane z magazynu liczymy w pełnych sztukach.
+                            if kind == "part":
+                                if abs(quantity - round(quantity)) > 1e-9:
+                                    raise ValueError("Ilość części musi być liczbą całkowitą (pełne sztuki)")
+                                quantity = float(round(quantity))
                             purchase_price = 0
                             stock_deducted = 0
                             if kind == "part" and sku:
@@ -2441,11 +2679,23 @@ class Handler(SimpleHTTPRequestHandler):
                         db.execute("UPDATE vehicles SET mileage=MAX(mileage,?) WHERE id=(SELECT vehicle_id FROM orders WHERE id=?)", (int(data["intake_mileage"]), order_id))
                     db.execute("UPDATE orders SET updated_at=? WHERE id=?", (local_now().isoformat(timespec="seconds"), order_id))
                     purge_expired_order_photos(db)
+                    changes = []
+                    if "status" in data and data["status"] != current_status["status"]:
+                        changes.append(f"status {current_status['status']}→{data['status']}")
+                    if "archived" in data:
+                        changes.append("zarchiwizowano" if (data["archived"] in (True, 1, "1", "true", "on")) else "przywrócono")
+                    if "items" in data and user["role"] != ROLE_WORKER:
+                        changes.append("pozycje/ceny")
+                    other = [key for key, _ in fields if key not in ("status", "archived")]
+                    if other:
+                        changes.append("dane zlecenia")
+                    log_audit(db, user, "order.update", "order", order_id, "; ".join(changes) or "aktualizacja")
                     return self.commit_response(db, {"message": "Zlecenie zaktualizowane"})
                 if path.startswith("/api/inventory/"):
                     item_id = int(path.rsplit("/", 1)[1])
                     delta = float(data.get("delta", 0))
                     db.execute("UPDATE inventory SET quantity=MAX(0, quantity+?) WHERE id=?", (delta, item_id))
+                    log_audit(db, user, "inventory.adjust", "inventory", item_id, f"Korekta stanu o {delta:+g}")
                     return self.commit_response(db, {"message": "Stan magazynowy zaktualizowany"})
             except (ValueError, sqlite3.Error) as exc:
                 return self.json_response({"error": str(exc)}, 400)

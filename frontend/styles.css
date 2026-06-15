@@ -605,4 +605,16 @@ tbody tr:hover { background: #fcfcfd; }
   .photo-actions > div:last-child { width: 100%; }
   .photo-actions .file-button { flex: 1; justify-content: center; }
   .order-photo-gallery { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .menu-access-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
+
+.menu-access { border: 1px solid var(--border, #d8dee9); border-radius: 10px; padding: 12px 14px; margin: 4px 0; }
+.menu-access legend { padding: 0 6px; font-weight: 600; font-size: 13px; }
+.menu-access-hint { margin: 0 0 10px; color: var(--muted, #667085); font-size: 12px; }
+.menu-access-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px 14px; }
+.menu-access .check-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.load-more { display: flex; justify-content: center; padding: 14px 0 4px; }
+.order-history { display: flex; flex-direction: column; gap: 8px; }
+.order-history-item { display: flex; gap: 12px; align-items: baseline; padding: 8px 10px; border: 1px solid var(--border, #e3e8ef); border-radius: 8px; }
+.order-history-item .mono { color: var(--muted, #667085); white-space: nowrap; font-size: 12px; }
+.order-history-item small { color: var(--muted, #667085); display: block; }

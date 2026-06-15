@@ -74,16 +74,56 @@ function showApp() {
   document.querySelector('#profile-initials').textContent = initials(state.auth.display_name);
   const roleLabels = {admin:'Administrator',advisor:'Doradca serwisowy',worker:'Pracownik warsztatu'};
   document.querySelector('#profile-role').textContent = roleLabels[state.auth.role] || 'Użytkownik';
-  document.querySelectorAll('[data-admin-only]').forEach(element => element.hidden = state.auth.role !== 'admin');
-  document.querySelector('#brand-link').href = state.auth.role === 'admin' ? '#dashboard' : '#orders';
-  document.querySelector('#global-add').hidden = state.auth.role === 'worker';
-  document.querySelector('#quick-scan').hidden = state.auth.role === 'worker';
+  const menu = userMenuSet();
+  document.querySelectorAll('.nav [data-route]').forEach(element => { element.hidden = !menu.has(element.dataset.route); });
+  document.querySelector('#brand-link').href = '#' + (menu.has('dashboard') ? 'dashboard' : firstAllowedRoute());
+  document.querySelector('#global-add').hidden = state.auth.role === 'worker' || !menu.has('orders');
+  document.querySelector('#quick-scan').hidden = state.auth.role === 'worker' || !menu.has('clients');
   document.querySelector('#notifications').hidden = state.auth.role !== 'admin';
 }
 
+const MENU_ORDER = ['dashboard','orders','calendar','clients','inventory','tires','sales','purchases','messages','reports','admin'];
+const MENU_MODULES = [['dashboard','Pulpit'],['orders','Zlecenia'],['calendar','Terminarz'],['clients','Klienci i pojazdy'],['inventory','Magazyn'],['tires','Przechowalnia opon'],['sales','Sprzedaż'],['purchases','Zakupy'],['messages','Wiadomości'],['reports','Raporty']];
+const ROLE_MENU_PRESET = { advisor:['orders','calendar','clients','inventory'], worker:['orders','calendar','clients','inventory'], admin: MENU_MODULES.map(([key])=>key) };
+function menuAccessFieldset(selectedRole, allowed) {
+  const set = new Set(allowed);
+  return `<fieldset class="menu-access" data-menu-access ${selectedRole === 'admin' ? 'hidden' : ''}>
+    <legend>Dostęp do menu</legend>
+    <p class="menu-access-hint">Zaznacz, które sekcje programu widzi i obsługuje ten pracownik. Administrator zawsze ma pełny dostęp.</p>
+    <div class="menu-access-grid">${MENU_MODULES.map(([key,label]) => `<label class="check-row"><input type="checkbox" name="menu" value="${key}" ${set.has(key) ? 'checked' : ''}> ${label}</label>`).join('')}</div>
+  </fieldset>`;
+}
+
+// Efektywny zestaw modułów. Administrator ZAWSZE ma pełny dostęp, a gdy serwer
+// nie zwróci pola „menu" (np. starsza wersja), używamy bezpiecznego presetu roli —
+// dzięki temu nikt, a zwłaszcza administrator, nie zostaje bez dostępu.
+function userMenuSet() {
+  if (state.auth?.role === 'admin') return new Set(MENU_ORDER);
+  if (Array.isArray(state.auth?.menu)) return new Set(state.auth.menu);
+  return new Set(ROLE_MENU_PRESET[state.auth?.role] || ['orders','calendar','clients','inventory']);
+}
+
+function firstAllowedRoute() {
+  const menu = userMenuSet();
+  return MENU_ORDER.find(route => menu.has(route)) || 'orders';
+}
+
 function routeAllowed(route) {
-  if (state.auth?.role === 'admin') return true;
-  return ['orders','calendar','clients','inventory'].includes(route);
+  return userMenuSet().has(route);
+}
+
+// Zlecenie gotowe do odbioru lub zakończone może edytować tylko administrator.
+const ORDER_LOCKED_STATUSES = ['Gotowe do odbioru', 'Zakończone'];
+function orderLockedForUser(status) {
+  return state.auth?.role !== 'admin' && ORDER_LOCKED_STATUSES.includes(status);
+}
+
+function orderHistorySection(order) {
+  const history = order.history || [];
+  if (!history.length) return '';
+  return `<section class="order-section"><div class="section-title"><span>5</span><div><h3>Historia zlecenia</h3><p>Kto i kiedy zmieniał to zlecenie.</p></div></div>
+    <div class="order-history">${history.slice().reverse().map(h => `<div class="order-history-item"><span class="mono">${auditWhen(h.at)}</span><div><strong>${escapeHtml(AUDIT_ACTION_LABELS[h.action] || h.action)}</strong><small>${escapeHtml(h.username || '—')}${h.summary ? ` · ${escapeHtml(h.summary)}` : ''}</small></div></div>`).join('')}</div>
+  </section>`;
 }
 
 async function restoreSession() {
@@ -251,31 +291,37 @@ function ordersTable(items, editable = true) {
       <td class="mono">${x.due_at ? `${shortDate(x.due_at)} · ${dayTime(x.due_at)}` : 'Bez terminu'}</td>
       <td><span class="employee"><i class="employee-dot" style="background:${x.employee_color || '#c9ced6'}"></i>${escapeHtml(x.employee_name || 'Nieprzypisane')}</span></td>
       <td>${statusBadge(x.status)}</td>${showAmounts ? `<td class="amount mono">${money(x.net_total)}</td>` : ''}
-      ${editable ? `<td><div class="row-actions">${x.status === 'Zakończone' && state.auth?.role !== 'admin' ? '' : `<button class="small-button" data-order-status="${x.id}" title="Zmień status">•••</button>`}</div></td>` : ''}
+      ${editable ? `<td><div class="row-actions">${orderLockedForUser(x.status) ? '' : `<button class="small-button" data-order-status="${x.id}" title="Zmień status">•••</button>`}</div></td>` : ''}
     </tr>`).join('')}</tbody></table>`;
 }
 
 async function renderOrders() {
-  const orders = await api('/orders');
   const worker = state.auth?.role === 'worker';
-  const actions = worker ? '' : `<button class="secondary-button">Eksportuj</button><button class="primary-button" data-action="order">＋ Nowe zlecenie</button>`;
+  const limit = state.ordersLimit || 100;
+  const archived = state.ordersArchived ? '&archived=1' : '';
+  const orders = await api(`/orders?limit=${limit}${archived}`);
+  const archiveToggle = worker ? '' : `<button class="secondary-button ${state.ordersArchived ? 'active' : ''}" data-toggle-archived-orders>${state.ordersArchived ? 'Aktywne' : 'Archiwum'}</button>`;
+  const actions = worker ? '' : `${archiveToggle}<button class="primary-button" data-action="order">＋ Nowe zlecenie</button>`;
   const filters = worker ? ['Wszystkie','Nowe','Diagnostyka','W realizacji','Oczekuje na części'] : ['Wszystkie','Nowe','Diagnostyka','W realizacji','Oczekuje na części','Gotowe do odbioru','Zakończone'];
   app.innerHTML = `
-    ${pageHead('Obsługa serwisu', worker ? 'Moje aktywne zlecenia' : 'Zlecenia warsztatowe', worker ? 'Tylko pojazdy przypisane do Ciebie i pozostające w pracy.' : 'Pełna kontrola prac, kosztów, części i odpowiedzialności zespołu.', actions)}
+    ${pageHead('Obsługa serwisu', worker ? 'Moje aktywne zlecenia' : (state.ordersArchived ? 'Zlecenia — archiwum' : 'Zlecenia warsztatowe'), worker ? 'Tylko pojazdy przypisane do Ciebie i pozostające w pracy.' : (state.ordersArchived ? 'Zlecenia zarchiwizowane. Otwórz, aby przywrócić.' : 'Pełna kontrola prac, kosztów, części i odpowiedzialności zespołu.'), actions)}
     <section class="panel">
       <div class="toolbar"><div class="toolbar-group"><label class="search-input"><span>⌕</span><input id="orders-search" placeholder="Numer, klient, rejestracja…"></label></div><div class="summary-strip"><span>Aktywne <strong>${orders.filter(x => !['Zakończone','Anulowane'].includes(x.status)).length}</strong></span>${worker ? `<span>Przypisane do mnie</span>` : `<span>Wartość <strong>${money(orders.reduce((sum,x) => sum + x.net_total, 0))}</strong></span>`}</div></div>
-      <div class="toolbar"><div class="toolbar-group filters" id="order-filters">${filters.map((x,i) => `<button class="filter-button ${i === 0 ? 'active' : ''}" data-order-filter="${i ? x : ''}">${x}</button>`).join('')}</div></div>
-      <div class="table-wrap" id="orders-table">${ordersTable(orders)}</div>
+      ${state.ordersArchived ? '' : `<div class="toolbar"><div class="toolbar-group filters" id="order-filters">${filters.map((x,i) => `<button class="filter-button ${i === 0 ? 'active' : ''}" data-order-filter="${i ? x : ''}">${x}</button>`).join('')}</div></div>`}
+      <div class="table-wrap" id="orders-table">${ordersTable(orders)}</div>${loadMoreButton('orders', orders.length, limit)}
     </section>`;
 }
 
 async function renderClients() {
-  const clients = await api('/clients');
   const worker = state.auth?.role === 'worker';
+  const limit = state.clientsLimit || 100;
+  const archived = state.clientsArchived ? '&archived=1' : '';
+  const clients = await api(`/clients?limit=${limit}${archived}`);
+  const archiveToggle = worker ? '' : `<button class="secondary-button ${state.clientsArchived ? 'active' : ''}" data-toggle-archived-clients>${state.clientsArchived ? 'Aktywni' : 'Archiwum'}</button>`;
   app.innerHTML = `
-    ${pageHead('CRM', worker ? 'Klienci aktywnych zleceń' : 'Klienci i pojazdy', worker ? 'Kontakty powiązane z aktualnie przypisanymi pojazdami.' : 'Historia kontaktów, napraw, pojazdów i rozliczeń w jednej kartotece.', worker ? '' : `<button class="secondary-button" data-action="scan">⌗ Skanuj dowód</button><button class="primary-button" data-action="client">＋ Dodaj klienta</button>`)}
+    ${pageHead('CRM', worker ? 'Klienci aktywnych zleceń' : (state.clientsArchived ? 'Klienci — archiwum' : 'Klienci i pojazdy'), worker ? 'Kontakty powiązane z aktualnie przypisanymi pojazdami.' : (state.clientsArchived ? 'Klienci zarchiwizowani. Otwórz, aby przywrócić.' : 'Historia kontaktów, napraw, pojazdów i rozliczeń w jednej kartotece.'), worker ? '' : `${archiveToggle}<button class="secondary-button" data-action="scan">⌗ Skanuj dowód</button><button class="primary-button" data-action="client">＋ Dodaj klienta</button>`)}
     <section class="panel"><div class="toolbar"><label class="search-input"><span>⌕</span><input id="client-search" placeholder="Szukaj klienta, telefonu, firmy…"></label><div class="summary-strip"><span>Klienci <strong>${clients.length}</strong></span><span>Pojazdy <strong>${clients.reduce((s,x)=>s+x.vehicle_count,0)}</strong></span></div></div>
-    <div class="client-grid" id="client-grid">${clients.map(clientCard).join('')}</div></section>`;
+    <div class="client-grid" id="client-grid">${clients.map(clientCard).join('')}</div>${loadMoreButton('clients', clients.length, limit)}</section>`;
 }
 
 const clientCard = c => `<article class="client-card" data-client-id="${c.id}" data-search="${escapeHtml(`${c.name} ${c.phone} ${c.company}`.toLowerCase())}">
@@ -346,22 +392,49 @@ async function renderCalendar() {
 }
 
 async function renderInventory() {
-  const items = await api('/inventory');
+  const limit = state.inventoryLimit || 100;
+  const items = await api(`/inventory?limit=${limit}`);
+  state.inventoryItems = items;
   const low = items.filter(x => x.available <= x.min_quantity);
   const worker = state.auth?.role === 'worker';
   app.innerHTML = `
-    ${pageHead('Gospodarka magazynowa', 'Magazyn części', worker ? 'Dostępność części i ich lokalizacja.' : 'Stany, rezerwacje, marże i adresy magazynowe bez dodatkowego programu.', worker ? '' : `<button class="secondary-button">⌗ Skanuj kod</button><button class="primary-button" data-action="stock">＋ Przyjmij towar</button>`)}
-    <div class="kpi-grid">${kpi('Pozycje magazynowe', items.length, '◇','blue','Magazyn główny')}${kpi('Wymagają zamówienia', low.length, '!','red','Stan dostępny ≤ minimum')}${worker ? '' : `${kpi('Wartość zakupu', money(items.reduce((s,x)=>s+x.quantity*x.purchase_price,0)), '↘','orange','Bieżący stan')}${kpi('Wartość sprzedaży', money(items.reduce((s,x)=>s+x.quantity*x.sale_price,0)), '↗','green','Potencjalna')}`}${kpi('Zarezerwowane', items.reduce((s,x)=>s+x.reserved,0), '▤','yellow','Pod aktywne zlecenia')}</div>
+    ${pageHead('Gospodarka magazynowa', 'Magazyn części', worker ? 'Dostępność części i ich lokalizacja.' : 'Stany, marże i adresy magazynowe bez dodatkowego programu.', worker ? '' : `<button class="secondary-button">⌗ Skanuj kod</button><button class="primary-button" data-action="stock">＋ Przyjmij towar</button>`)}
+    <div class="kpi-grid">${kpi('Pozycje magazynowe', items.length, '◇','blue','Magazyn główny')}${kpi('Wymagają zamówienia', low.length, '!','red','Stan ≤ minimum')}${worker ? '' : `${kpi('Wartość zakupu', money(items.reduce((s,x)=>s+x.quantity*x.purchase_price,0)), '↘','orange','Bieżący stan')}${kpi('Wartość sprzedaży', money(items.reduce((s,x)=>s+x.quantity*x.sale_price,0)), '↗','green','Potencjalna')}`}</div>
     <section class="panel"><div class="toolbar"><label class="search-input"><span>⌕</span><input id="stock-search" placeholder="Nazwa, SKU, kod kreskowy…"></label><div class="toolbar-group filters"><button class="filter-button active" data-stock-filter="all">Wszystkie</button><button class="filter-button" data-stock-filter="low">Niski stan (${low.length})</button></div></div>
-    <div class="table-wrap" id="stock-table">${inventoryTable(items)}</div></section>`;
+    <div class="table-wrap" id="stock-table">${inventoryTable(items)}</div>${loadMoreButton('inventory', items.length, limit)}</section>`;
+}
+
+function loadMoreButton(view, count, limit) {
+  return count >= limit ? `<div class="load-more"><button class="secondary-button" data-load-more="${view}">Pokaż więcej</button></div>` : '';
 }
 
 function inventoryTable(items) {
   const worker = state.auth?.role === 'worker';
   return `<table><thead><tr><th>Towar</th><th>Lokalizacja</th><th>Dostępność</th>${worker ? '' : '<th>Zakup</th><th>Sprzedaż</th><th>Marża</th><th></th>'}</tr></thead><tbody>${items.map(x => {
     const low = x.available <= x.min_quantity; const pct = Math.min(100, (x.available / Math.max(x.min_quantity*2,1))*100);
-    return `<tr data-stock-row data-low="${low}" data-search="${escapeHtml(`${x.name} ${x.sku} ${x.barcode}`.toLowerCase())}"><td><span class="cell-title">${escapeHtml(x.name)}</span><span class="cell-subtitle mono">${escapeHtml(x.sku)} · ${escapeHtml(x.category)}</span></td><td><span class="cell-title">${escapeHtml(x.warehouse)}</span><span class="cell-subtitle">Regał ${escapeHtml(x.location)}</span></td><td><div class="stock-level ${low?'low':''}"><span class="mono"><strong>${x.available}</strong> dostępne · ${x.reserved} rez.</span><div><i style="width:${pct}%"></i></div></div></td>${worker ? '' : `<td>${money(x.purchase_price)}</td><td><strong>${money(x.sale_price)}</strong></td><td>${x.markup}%</td><td><div class="row-actions"><button class="small-button" data-stock-delta="-1" data-stock-id="${x.id}">−</button><button class="small-button" data-stock-delta="1" data-stock-id="${x.id}">＋</button></div></td>`}</tr>`;
+    return `<tr data-stock-row data-low="${low}" data-search="${escapeHtml(`${x.name} ${x.sku} ${x.barcode}`.toLowerCase())}"><td><span class="cell-title">${escapeHtml(x.name)}</span><span class="cell-subtitle mono">${escapeHtml(x.sku)} · ${escapeHtml(x.category)}</span></td><td><span class="cell-title">${escapeHtml(x.warehouse)}</span><span class="cell-subtitle">Regał ${escapeHtml(x.location)}</span></td><td><div class="stock-level ${low?'low':''}"><span class="mono"><strong>${x.available}</strong> dostępne</span><div><i style="width:${pct}%"></i></div></div></td>${worker ? '' : `<td>${money(x.purchase_price)}</td><td><strong>${money(x.sale_price)}</strong></td><td>${x.markup}%</td><td><div class="row-actions"><button class="small-button" data-issue-stock="${x.id}" title="Wydaj na zlecenie" ${x.available > 0 ? '' : 'disabled'}>→ Zlecenie</button><button class="small-button" data-stock-delta="-1" data-stock-id="${x.id}">−</button><button class="small-button" data-stock-delta="1" data-stock-id="${x.id}">＋</button></div></td>`}</tr>`;
   }).join('')}</tbody></table>`;
+}
+
+function issueStockForm(item, orders) {
+  const active = orders.filter(order => !['Zakończone', 'Anulowane'].includes(order.status));
+  if (!active.length) return null;
+  return `<form id="issue-stock-form" class="stack-form" data-sku="${escapeHtml(item.sku)}" data-name="${escapeHtml(item.name)}">
+    <div class="detail-hero"><div><h3>${escapeHtml(item.name)}</h3><p class="mono">${escapeHtml(item.sku)} · dostępne ${item.available}</p></div></div>
+    <label>Zlecenie *<select name="order_id" required>${active.map(order => `<option value="${order.id}">${escapeHtml(`${order.number} · ${order.registration} · ${order.client_name} · ${order.status}`)}</option>`).join('')}</select></label>
+    <div class="form-grid"><label>Ilość (szt.) *<input name="quantity" type="number" min="1" step="1" max="${Math.floor(item.available)}" value="1" required></label><label>Cena sprzedaży netto *<input name="unit_price" type="number" min="0" step="0.01" value="${Number(item.sale_price || 0)}" required></label></div>
+    <div class="form-footer"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Wydaj na zlecenie</button></div>
+  </form>`;
+}
+
+async function openIssueStockModal(stockId) {
+  const item = (state.inventoryItems || []).find(x => String(x.id) === String(stockId));
+  if (!item) return;
+  if (!(item.available > 0)) return toast('Brak dostępnej ilości na magazynie');
+  const orders = await api('/orders');
+  const form = issueStockForm(item, orders);
+  if (!form) return toast('Brak aktywnych zleceń. Najpierw utwórz lub otwórz zlecenie.');
+  openModal({ title: 'Wydaj część na zlecenie', eyebrow: 'Magazyn → zlecenie', content: form });
 }
 
 function inventoryForm() {
@@ -369,7 +442,7 @@ function inventoryForm() {
     <div class="form-grid"><label>Kod / SKU<input name="sku" required></label><label>Nazwa części<input name="name" required></label></div>
     <div class="form-grid"><label>Kategoria<input name="category" placeholder="Filtry, hamulce, oleje..." required></label><label>Kod kreskowy<input name="barcode"></label></div>
     <div class="form-grid"><label>Magazyn<input name="warehouse" value="Główny" required></label><label>Lokalizacja<input name="location" placeholder="A-01-03"></label></div>
-    <div class="form-grid three"><label>Ilość<input name="quantity" type="number" min="0" step="0.01" value="1" required></label><label>Stan minimalny<input name="min_quantity" type="number" min="0" step="0.01" value="0"></label><label>Zarezerwowane<input name="reserved" type="number" min="0" step="0.01" value="0"></label></div>
+    <div class="form-grid"><label>Ilość<input name="quantity" type="number" min="0" step="0.01" value="1" required></label><label>Stan minimalny<input name="min_quantity" type="number" min="0" step="0.01" value="0"></label></div>
     <div class="form-grid"><label>Cena zakupu netto<input name="purchase_price" type="number" min="0" step="0.01" value="0"></label><label>Cena sprzedaży netto<input name="sale_price" type="number" min="0" step="0.01" value="0"></label></div>
     <div class="form-footer"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">Dodaj do magazynu</button></div>
   </form>`;
@@ -380,7 +453,7 @@ async function renderAdmin() {
     location.hash = 'dashboard';
     return;
   }
-  const [users, employees, notificationSettings] = await Promise.all([api('/admin/users'), api('/admin/employees'), api('/admin/notification-settings')]);
+  const [users, employees, notificationSettings, audit] = await Promise.all([api('/admin/users'), api('/admin/employees'), api('/admin/notification-settings'), api('/admin/audit?limit=100').catch(() => [])]);
   state.adminData = { users, employees, notificationSettings };
   app.innerHTML = `
     ${pageHead('Bezpieczeństwo i zespół', 'Administracja', 'Konta dostępu są oddzielone od kart pracowników.', `<button class="secondary-button" data-action="employee">＋ Pracownik</button><button class="primary-button" data-action="user">＋ Konto użytkownika</button>`)}
@@ -388,7 +461,25 @@ async function renderAdmin() {
       ${notificationSettingsForm(notificationSettings)}
       <section class="panel"><header class="panel-header"><div><h2>Użytkownicy systemu</h2><p>${users.length} kont · administrator, doradca i pracownik</p></div></header><div class="table-wrap"><table><thead><tr><th>Użytkownik</th><th>Login</th><th>Poziom dostępu</th><th>Status</th><th></th></tr></thead><tbody>${users.map(user => `<tr><td><span class="cell-title">${escapeHtml(user.display_name)}</span><span class="cell-subtitle">${escapeHtml(user.employee_name || 'Bez powiązania z pracownikiem')}</span></td><td class="mono">${escapeHtml(user.username)}</td><td><span class="role-badge ${user.role}">${({admin:'Administrator',advisor:'Doradca',worker:'Pracownik'})[user.role] || user.role}</span></td><td>${user.active ? statusBadge('Aktywne') : statusBadge('Zablokowane')}</td><td><button class="small-button" data-edit-user="${user.id}">Edytuj</button></td></tr>`).join('')}</tbody></table></div></section>
       <section class="panel"><header class="panel-header"><div><h2>Pracownicy</h2><p>Karty zespołu, przydzielanie prac i zasady wynagrodzeń</p></div></header><div class="table-wrap"><table><thead><tr><th>Pracownik</th><th>Stanowisko</th><th>Stawka / premia</th><th>Zlecenia</th><th></th></tr></thead><tbody>${employees.map(employee => `<tr><td><span class="employee-dot" style="background:${employee.color}"></span><strong>${escapeHtml(employee.name)}</strong></td><td>${escapeHtml(employee.role)}</td><td>${money(employee.hourly_rate)} / j.<span class="cell-subtitle">${employee.labor_commission}% od prac</span></td><td>${employee.order_count}</td><td><button class="small-button" data-edit-employee="${employee.id}">Edytuj</button></td></tr>`).join('')}</tbody></table></div></section>
+      ${auditPanel(audit)}
     </div>`;
+}
+
+const AUDIT_ACTION_LABELS = {
+  'order.create':'Utworzenie zlecenia','order.update':'Zmiana zlecenia',
+  'client.create':'Nowy klient','invoice.create':'Dokument sprzedaży',
+  'purchase.create':'Zakup','purchase.import':'Import XML zakupu',
+  'inventory.create':'Nowa pozycja magazynu','inventory.adjust':'Korekta magazynu',
+  'user.create':'Nowe konto','user.update':'Zmiana konta',
+  'employee.create':'Nowy pracownik','employee.update':'Zmiana pracownika',
+  'client.archive':'Archiwizacja klienta','client.restore':'Przywrócenie klienta',
+  'vehicle.archive':'Archiwizacja pojazdu','vehicle.restore':'Przywrócenie pojazdu',
+};
+const auditWhen = value => value ? new Date(`${value}`.replace(' ','T')).toLocaleString('pl-PL',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}) : '—';
+
+function auditPanel(entries) {
+  return `<section class="panel span-2"><header class="panel-header"><div><h2>Dziennik zdarzeń</h2><p>Ostatnie zmiany w systemie: kto, kiedy i co zmienił</p></div></header>
+    <div class="table-wrap">${entries.length ? `<table><thead><tr><th>Kiedy</th><th>Użytkownik</th><th>Zdarzenie</th><th>Szczegóły</th></tr></thead><tbody>${entries.map(item => `<tr><td class="mono">${auditWhen(item.at)}</td><td>${escapeHtml(item.username || '—')}</td><td><span class="cell-title">${escapeHtml(AUDIT_ACTION_LABELS[item.action] || item.action)}</span>${item.entity_id ? `<span class="cell-subtitle mono">#${item.entity_id}</span>` : ''}</td><td>${escapeHtml(item.summary || '')}</td></tr>`).join('')}</tbody></table>` : '<div class="empty-state"><strong>Brak zdarzeń</strong>Dziennik jest pusty.</div>'}</div></section>`;
 }
 
 function notificationSettingsForm(settings) {
@@ -422,6 +513,7 @@ function userForm(user = {}) {
     <div class="form-grid"><label>Poziom dostępu<select name="role" data-user-role><option value="advisor" ${selectedRole === 'advisor' ? 'selected' : ''}>Doradca · PIN</option><option value="worker" ${selectedRole === 'worker' ? 'selected' : ''}>Pracownik · PIN</option><option value="admin" ${selectedRole === 'admin' ? 'selected' : ''}>Administrator</option></select></label><label>Powiązany pracownik<select name="employee_id" data-user-employee ${selectedRole === 'worker' ? 'required' : ''}><option value="">Brak powiązania</option>${employees.map(employee => `<option value="${employee.id}" ${String(user.employee_id) === String(employee.id) ? 'selected' : ''}>${escapeHtml(employee.name)} · ${escapeHtml(employee.role)}</option>`).join('')}</select></label></div>
     <label>${editing ? 'Nowe hasło / PIN (pozostaw puste bez zmiany)' : 'Hasło / PIN'}<input name="password" data-user-credential type="password" autocomplete="new-password" ${usesPin ? 'inputmode="numeric" pattern="[0-9]{4}" minlength="4" maxlength="4"' : 'minlength="10"'} ${editing ? '' : 'required'}><small data-credential-help>${usesPin ? 'Dokładnie 4 cyfry.' : 'Minimum 10 znaków, co najmniej jedna litera i jedna cyfra.'}</small></label>
     ${editing ? `<label class="check-row"><input name="active" type="checkbox" ${user.active ? 'checked' : ''}> Konto aktywne</label>` : ''}
+    ${menuAccessFieldset(selectedRole, editing ? (user.menu || ROLE_MENU_PRESET[selectedRole] || []) : (ROLE_MENU_PRESET[selectedRole] || []))}
     <div class="form-footer"><button type="button" class="secondary-button" data-close-modal>Anuluj</button><button class="primary-button">${editing ? 'Zapisz zmiany' : 'Utwórz konto'}</button></div>
   </form>`;
 }
@@ -520,7 +612,7 @@ function hartOrderOptions(orders) {
 }
 
 function hartAllocationRow(orders) {
-  return `<div class="hart-allocation-row" data-import-allocation><select class="hart-order">${hartOrderOptions(orders)}</select><input class="hart-qty" type="number" min="0" step="0.01" value="0" aria-label="Ilość do zlecenia"><button type="button" class="small-button" data-remove-hart-allocation title="Usuń przydział">×</button></div>`;
+  return `<div class="hart-allocation-row" data-import-allocation><select class="hart-order">${hartOrderOptions(orders)}</select><input class="hart-qty" type="number" min="0" step="1" value="0" aria-label="Ilość do zlecenia"><button type="button" class="small-button" data-remove-hart-allocation title="Usuń przydział">×</button></div>`;
 }
 
 function hartImportForm(data) {
@@ -828,14 +920,21 @@ const renderers = { dashboard: renderDashboard, orders: renderOrders, calendar: 
 
 async function navigate(route = location.hash.slice(1) || 'dashboard') {
   let [baseRoute, detailId] = route.split('/');
-  if (!routeAllowed(baseRoute)) { route = 'orders'; baseRoute = 'orders'; detailId = ''; }
-  if (!renderers[baseRoute]) route = 'dashboard';
-  const activeRoute = renderers[baseRoute] ? baseRoute : 'dashboard';
+  if (!routeAllowed(baseRoute) || !renderers[baseRoute]) { baseRoute = firstAllowedRoute(); detailId = ''; }
+  const activeRoute = renderers[baseRoute] ? baseRoute : 'orders';
   state.route = activeRoute;
   document.querySelectorAll('[data-route]').forEach(x => x.classList.toggle('active', x.dataset.route === activeRoute));
   document.querySelector('#sidebar').classList.remove('open');
   setLoading();
-  try { await renderers[activeRoute](); if (activeRoute === 'orders' && detailId) await showOrder(detailId); await refreshOrderCount(); } catch (error) { app.innerHTML = `<div class="empty-state"><strong>Nie udało się wczytać widoku</strong>${escapeHtml(error.message)}</div>`; }
+  if (!routeAllowed(activeRoute)) {
+    app.innerHTML = '<div class="empty-state"><strong>Brak przydzielonych modułów</strong>Skontaktuj się z administratorem, aby nadać dostęp.</div>';
+    return;
+  }
+  try {
+    await renderers[activeRoute]();
+    if (activeRoute === 'orders' && detailId) await showOrder(detailId);
+    if (routeAllowed('orders')) await refreshOrderCount();
+  } catch (error) { app.innerHTML = `<div class="empty-state"><strong>Nie udało się wczytać widoku</strong>${escapeHtml(error.message)}</div>`; }
 }
 
 function orderForm(draft = {}, selectedClient = '') {
@@ -897,7 +996,7 @@ function messageForm() { const c=state.bootstrap.clients[0]; return `<form class
 
 async function showClient(id) {
   const c = await api(`/clients/${id}`);
-  const actions = state.auth?.role === 'worker' ? '' : `<div class="detail-actions"><button class="secondary-button" data-add-vehicle-client="${c.id}">＋ Dodaj samochód</button><button class="secondary-button" data-scan-client="${c.id}">⌗ Skanuj dowód</button></div>`;
+  const actions = state.auth?.role === 'worker' ? '' : `<div class="detail-actions"><button class="secondary-button" data-add-vehicle-client="${c.id}">＋ Dodaj samochód</button><button class="secondary-button" data-scan-client="${c.id}">⌗ Skanuj dowód</button><button class="secondary-button" data-archive-client="${c.id}" data-archived="${c.archived ? 1 : 0}">${c.archived ? 'Przywróć' : 'Archiwizuj'}</button></div>`;
   openModal({eyebrow:'Karta klienta',title:c.name,content:`<div class="detail-hero"><span class="client-avatar">${initials(c.name)}</span><div><h3>${escapeHtml(c.name)}</h3><p>${escapeHtml(c.phone)} · ${escapeHtml(c.email || 'brak e-maila')} ${c.nip ? `· NIP ${escapeHtml(c.nip)}` : ''}</p></div></div>${actions}<p class="eyebrow" style="margin-top:18px">Pojazdy</p><div class="vehicle-list">${c.vehicles.map(v=>`<div class="vehicle-row"><div><strong>${escapeHtml(v.registration)} · ${escapeHtml(v.make)} ${escapeHtml(v.model)}</strong><small>${v.year||''} · ${Number(v.mileage).toLocaleString('pl-PL')} km${v.engine_capacity ? ` · ${v.engine_capacity} cm³` : ''}</small></div><button class="small-button">›</button></div>`).join('')}</div><p class="eyebrow" style="margin-top:18px">Aktywne zlecenia</p>${ordersTable(c.orders,false)}`});
 }
 
@@ -908,11 +1007,24 @@ function orderItemRow(item = { kind: 'service', name: '', sku: '', quantity: 1, 
     <select class="item-kind" aria-label="Typ pozycji"><option value="service" ${item.kind === 'service' ? 'selected' : ''}>Praca</option><option value="part" ${item.kind === 'part' ? 'selected' : ''}>Część</option></select>
     <input class="item-name" value="${escapeHtml(item.name)}" placeholder="Nazwa pracy lub części">
     <input class="item-sku" value="${escapeHtml(item.sku || '')}" placeholder="SKU / nr katalogowy">
-    <input class="item-qty" type="number" min="0.01" step="0.01" value="${item.quantity}">
+    <input class="item-qty" type="number" min="${item.kind === 'part' ? '1' : '0.01'}" step="${item.kind === 'part' ? '1' : '0.01'}" value="${item.kind === 'part' ? Math.max(1, Math.round(Number(item.quantity) || 1)) : item.quantity}">
     <input class="item-price" type="number" min="0" step="0.01" value="${item.unit_price}">
     <strong class="item-total mono">${money(Number(item.quantity) * Number(item.unit_price))}</strong>
     <button type="button" class="small-button" data-remove-item title="Usuń pozycję">×</button>
   </div>`;
+}
+
+// Części pobierane z magazynu liczymy w sztukach całkowitych; prace (r-g) mogą być ułamkowe.
+function applyItemKindConstraints(row) {
+  if (!row) return;
+  const qty = row.querySelector('.item-qty');
+  if (!qty) return;
+  if (row.querySelector('.item-kind').value === 'part') {
+    qty.step = '1'; qty.min = '1';
+    qty.value = String(Math.max(1, Math.round(Number(qty.value) || 1)));
+  } else {
+    qty.step = '0.01'; qty.min = '0.01';
+  }
 }
 
 function recalculateOrderItems() {
@@ -993,14 +1105,14 @@ async function showOrder(id) {
     return;
   }
   const employees = state.bootstrap.employees.map(e => `<option value="${e.id}" ${String(e.id) === String(order.employee_id) ? 'selected' : ''}>${escapeHtml(e.name)}</option>`).join('');
-  const completedStatusLocked = order.status === 'Zakończone' && state.auth?.role !== 'admin';
+  const completedStatusLocked = orderLockedForUser(order.status);
   openModal({ eyebrow: order.number, title: `${order.registration} · ${order.title}`, className: 'order-modal', content: `
     <form id="order-detail-form" data-id="${order.id}">
-      <div class="order-toolbar"><div>${statusBadge(order.status)} <span class="order-client-line">${escapeHtml(order.client_name)} · ${escapeHtml(order.client_phone)}</span></div><div><button type="button" class="secondary-button" data-print-form="intake">Drukuj przyjęcie</button><button type="button" class="secondary-button" data-print-form="release">Drukuj wydanie</button></div></div>
+      <div class="order-toolbar"><div>${statusBadge(order.status)} ${order.archived ? statusBadge('Zarchiwizowane') : ''} <span class="order-client-line">${escapeHtml(order.client_name)} · ${escapeHtml(order.client_phone)}</span></div><div><button type="button" class="secondary-button" data-print-form="intake">Drukuj przyjęcie</button><button type="button" class="secondary-button" data-print-form="release">Drukuj wydanie</button><button type="button" class="secondary-button" data-print-form="checkup">Karta przeglądu</button><button type="button" class="secondary-button" data-archive-order="${order.id}" data-archived="${order.archived ? 1 : 0}">${order.archived ? 'Przywróć' : 'Archiwizuj'}</button></div></div>
       <section class="order-section"><div class="section-title"><span>1</span><div><h3>Dane zlecenia i przyjęcia</h3><p>Podstawowe ustalenia z klientem i stan pojazdu.</p></div></div>
         <div class="form-grid">
           <div class="field full"><label>Zakres zlecenia *</label><input name="title" value="${escapeHtml(order.title)}" required></div>
-          <div class="field"><label>Status</label><select name="status" ${completedStatusLocked ? 'disabled' : ''}>${optionList(['Nowe','Diagnostyka','W realizacji','Oczekuje na części','Gotowe do odbioru','Zakończone','Anulowane'], order.status)}</select>${completedStatusLocked ? '<small>Tylko administrator może ponownie otworzyć zakończone zlecenie.</small>' : ''}</div>
+          <div class="field"><label>Status</label><select name="status" ${completedStatusLocked ? 'disabled' : ''}>${optionList(['Nowe','Diagnostyka','W realizacji','Oczekuje na części','Gotowe do odbioru','Zakończone','Anulowane'], order.status)}</select>${completedStatusLocked ? '<small>Tylko administrator może zmieniać zlecenie gotowe do odbioru lub zakończone.</small>' : ''}</div>
           <div class="field"><label>Priorytet</label><select name="priority">${optionList(['Normalny','Wysoki','Pilny'], order.priority)}</select></div>
           <div class="field"><label>Pracownik</label><select name="employee_id"><option value="">Nieprzypisany</option>${employees}</select></div>
           <div class="field"><label>Planowane zakończenie</label><input name="due_at" type="datetime-local" value="${escapeHtml((order.due_at || '').slice(0,16))}"></div>
@@ -1029,9 +1141,13 @@ async function showOrder(id) {
         </div>
         <div class="form-grid release-fields"><div class="field"><label>Data wydania</label><input name="released_at" type="datetime-local" value="${escapeHtml((order.released_at || '').slice(0,16))}"></div><div class="field"><label>Uwagi przy wydaniu</label><input name="release_notes" value="${escapeHtml(order.release_notes || '')}"></div></div>
       </section>
-      <div class="sticky-form-actions"><span>Zmiany zostaną zapisane w historii zlecenia.</span><div><button type="button" class="secondary-button" data-close-modal>Zamknij</button><button class="primary-button">Zapisz zmiany</button></div></div>
+      ${orderHistorySection(order)}
+      <div class="sticky-form-actions"><span>${completedStatusLocked ? 'Zlecenie gotowe do odbioru lub zakończone — edycja tylko dla administratora.' : 'Zmiany zostaną zapisane w historii zlecenia.'}</span><div><button type="button" class="secondary-button" data-close-modal>Zamknij</button>${completedStatusLocked ? '' : '<button class="primary-button">Zapisz zmiany</button>'}</div></div>
     </form>` });
   recalculateOrderItems();
+  if (completedStatusLocked) {
+    modalLayer.querySelectorAll('#order-detail-form input, #order-detail-form select, #order-detail-form textarea, #order-detail-form [data-add-item], #order-detail-form [data-remove-item]').forEach(element => { element.disabled = true; });
+  }
 }
 
 function printableOrderForm(order, type) {
@@ -1045,8 +1161,83 @@ function printableOrderForm(order, type) {
   <p class="note">Dokument sporządzono w dwóch jednobrzmiących egzemplarzach, po jednym dla klienta i serwisu.</p><div class="signatures"><div class="signature">Data i podpis klienta</div><div class="signature">Podpis pracownika serwisu</div></div></body></html>`;
 }
 
+const checkupSections = [
+  ['Ogumienie i koła', [
+    'Przód lewe – bieżnik ____ mm, ciśnienie ____ bar',
+    'Przód prawe – bieżnik ____ mm, ciśnienie ____ bar',
+    'Tył lewe – bieżnik ____ mm, ciśnienie ____ bar',
+    'Tył prawe – bieżnik ____ mm, ciśnienie ____ bar',
+    'Koło zapasowe / dojazdowe',
+    'Stan felg i śrub/nakrętek',
+  ]],
+  ['Hamulce', [
+    'Klocki hamulcowe – przód',
+    'Klocki hamulcowe – tył',
+    'Tarcze / szczęki – przód',
+    'Tarcze / szczęki – tył',
+    'Poziom i stan płynu hamulcowego',
+    'Hamulec postojowy',
+  ]],
+  ['Płyny eksploatacyjne', [
+    'Olej silnikowy – poziom i stan',
+    'Płyn chłodniczy',
+    'Płyn do spryskiwaczy',
+    'Płyn wspomagania kierownicy',
+    'Olej w skrzyni biegów (jeśli dotyczy)',
+  ]],
+  ['Zawieszenie i układ kierowniczy', [
+    'Amortyzatory – przód',
+    'Amortyzatory – tył',
+    'Tuleje, drążki kierownicze, łożyska',
+    'Geometria / zbieżność kół',
+    'Łożyska kół',
+  ]],
+  ['Oświetlenie i elektryka', [
+    'Światła mijania',
+    'Światła drogowe',
+    'Kierunkowskazy i światła awaryjne',
+    'Światła stop i tylne',
+    'Oświetlenie tablicy rejestracyjnej',
+    'Akumulator – stan i napięcie',
+  ]],
+  ['Pasy, filtry, wycieraczki', [
+    'Pasek klinowy / wieloklinowy',
+    'Pasek / łańcuch rozrządu (jeśli widoczny)',
+    'Filtr powietrza',
+    'Filtr kabinowy',
+    'Filtr paliwa',
+    'Filtr oleju',
+    'Wycieraczki przód i tył',
+  ]],
+  ['Układ wydechowy i podwozie', [
+    'Tłumik i katalizator',
+    'Szczelność układu wydechowego',
+    'Stan podwozia / korozja',
+    'Wycieki płynów',
+  ]],
+  ['Diagnostyka komputerowa (OBD)', [
+    'Odczyt kodów błędów',
+    'Kontrola czujników i sterowników',
+  ]],
+];
+
+const checkupRow = label => `<tr><td>${escapeHtml(label)}</td><td class="chk">□</td><td class="chk">□</td><td class="chk">□</td><td class="notes"></td></tr>`;
+
+function printableCheckupForm(order) {
+  const sections = checkupSections.map(([title, items]) => `<h2>${escapeHtml(title)}</h2><table><thead><tr><th>Element</th><th>OK</th><th>Uwaga</th><th>Wymiana</th><th>Uwagi</th></tr></thead><tbody>${items.map(checkupRow).join('')}</tbody></table>`).join('');
+  return `<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>Karta przeglądu ${escapeHtml(order.number)}</title><style>@page{size:A4;margin:12mm}*{box-sizing:border-box}body{font:11px Arial;color:#171d28;margin:0}h1{font-size:20px;margin:0}h2{font-size:12px;margin:14px 0 4px;border-bottom:2px solid #ed6b3f;padding-bottom:4px}.head{display:flex;justify-content:space-between;align-items:start}.brand{font-size:16px;font-weight:800;color:#ed6b3f}.meta{text-align:right;line-height:1.5}.grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 22px;margin-bottom:6px}.box{border:1px solid #bbb;min-height:48px;padding:6px;white-space:pre-wrap}.notes-box{min-height:140px}.line{border-bottom:1px dotted #777;height:22px}table{width:100%;border-collapse:collapse;margin-bottom:2px}th,td{border:1px solid #bbb;padding:4px 6px;text-align:left}th{background:#f2f3f5}td.chk{text-align:center;width:48px}td.notes{width:220px;height:24px}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:60px;margin-top:30px;text-align:center}.signature{border-top:1px solid #333;padding-top:6px}.note{font-size:9px;color:#555;line-height:1.4}@media print{button{display:none}}</style></head><body>
+  <div class="head"><div><div class="brand">NOVA WORKSHOP</div><h1>Karta przeglądu technicznego pojazdu</h1></div><div class="meta"><strong>${escapeHtml(order.number)}</strong><br>Data: ${new Date().toLocaleString('pl-PL')}</div></div>
+  <h2>Klient i pojazd</h2><div class="grid"><div><strong>Klient:</strong> ${escapeHtml(order.client_name)}<br><strong>Telefon:</strong> ${escapeHtml(order.client_phone)}</div><div><strong>Pojazd:</strong> ${escapeHtml(order.make)} ${escapeHtml(order.model)} (${order.year || '—'})<br><strong>Rejestracja:</strong> ${escapeHtml(order.registration)}<br><strong>VIN:</strong> ${escapeHtml(order.vin || '—')}</div></div>
+  <h2>Dane przeglądu</h2><div class="grid"><div><strong>Przebieg:</strong> ${order.intake_mileage || order.vehicle_mileage || '________'} km</div><div><strong>Mechanik:</strong> ______________________</div></div>
+  ${sections}
+  <h2>Uwagi i zalecenia</h2><div class="box notes-box">${'<div class="line"></div>'.repeat(6)}</div>
+  <p class="note">Legenda: OK – sprawne, Uwaga – do obserwacji / zalecana wymiana w przyszłości, Wymiana – wymagana wymiana lub naprawa.</p>
+  <div class="signatures"><div class="signature">Data i podpis mechanika</div><div class="signature">Podpis kontroli jakości</div></div></body></html>`;
+}
+
 function printOrderForm(type) {
   if (!state.currentOrder) return;
+  if (type === 'checkup') return openPrintWindow(printableCheckupForm(state.currentOrder));
   openPrintWindow(printableOrderForm(state.currentOrder, type));
 }
 
@@ -1416,6 +1607,39 @@ document.addEventListener('click', async event => {
   const client = event.target.closest('[data-client-id]'); if (client) showClient(client.dataset.clientId);
   const status = event.target.closest('[data-order-status]'); if (status) showStatusMenu(status.dataset.orderStatus);
   const setStatus = event.target.closest('[data-set-status]'); if (setStatus) { await api(`/orders/${setStatus.dataset.id}`, {method:'PATCH',body:{status:setStatus.dataset.setStatus}}); closeModal(); toast('Status zlecenia zaktualizowany'); navigate(state.route); }
+  const archiveOrder = event.target.closest('[data-archive-order]');
+  if (archiveOrder) {
+    const makeArchived = archiveOrder.dataset.archived !== '1';
+    if (makeArchived && !confirm('Zarchiwizować zlecenie? Zniknie z list, ale pozostanie w historii.')) return;
+    try {
+      await api(`/orders/${archiveOrder.dataset.archiveOrder}`, {method:'PATCH', body:{archived: makeArchived}});
+      closeModal(); toast(makeArchived ? 'Zlecenie zarchiwizowane' : 'Zlecenie przywrócone'); await navigate(state.route);
+    } catch (error) { toast(error.message); }
+    return;
+  }
+  const archiveClient = event.target.closest('[data-archive-client]');
+  if (archiveClient) {
+    const makeArchived = archiveClient.dataset.archived !== '1';
+    if (makeArchived && !confirm('Zarchiwizować klienta? Zniknie z list, ale pozostanie w historii.')) return;
+    try {
+      await api(`/clients/${archiveClient.dataset.archiveClient}`, {method:'PATCH', body:{archived: makeArchived}});
+      closeModal(); toast(makeArchived ? 'Klient zarchiwizowany' : 'Klient przywrócony'); await renderClients();
+    } catch (error) { toast(error.message); }
+    return;
+  }
+  const loadMore = event.target.closest('[data-load-more]');
+  if (loadMore) {
+    const view = loadMore.dataset.loadMore;
+    if (view === 'orders') { state.ordersLimit = (state.ordersLimit || 100) + 100; await renderOrders(); }
+    else if (view === 'clients') { state.clientsLimit = (state.clientsLimit || 100) + 100; await renderClients(); }
+    else if (view === 'inventory') { state.inventoryLimit = (state.inventoryLimit || 100) + 100; await renderInventory(); }
+    return;
+  }
+  const toggleArchOrders = event.target.closest('[data-toggle-archived-orders]');
+  if (toggleArchOrders) { state.ordersArchived = !state.ordersArchived; state.ordersLimit = 100; await renderOrders(); return; }
+  const toggleArchClients = event.target.closest('[data-toggle-archived-clients]');
+  if (toggleArchClients) { state.clientsArchived = !state.clientsArchived; state.clientsLimit = 100; await renderClients(); return; }
+  const issueStock = event.target.closest('[data-issue-stock]'); if (issueStock) return openIssueStockModal(issueStock.dataset.issueStock);
   const stock = event.target.closest('[data-stock-delta]'); if (stock) { await api(`/inventory/${stock.dataset.stockId}`, {method:'PATCH',body:{delta:Number(stock.dataset.stockDelta)}}); toast('Stan magazynowy zaktualizowany'); renderInventory(); }
   const calendarView = event.target.closest('[data-calendar-view]');
   if (calendarView) { state.calendarView=calendarView.dataset.calendarView; return renderCalendar(); }
@@ -1468,6 +1692,12 @@ document.addEventListener('change', async event => {
     if (pinMode) credential.pattern = '[0-9]{4}'; else credential.removeAttribute('pattern');
     employee.required = event.target.value === 'worker';
     form.querySelector('[data-credential-help]').textContent = pinMode ? 'Dokładnie 4 cyfry.' : 'Minimum 10 znaków, co najmniej jedna litera i jedna cyfra.';
+    const menuBox = form.querySelector('[data-menu-access]');
+    if (menuBox) {
+      menuBox.hidden = event.target.value === 'admin';
+      const preset = new Set(ROLE_MENU_PRESET[event.target.value] || []);
+      menuBox.querySelectorAll('input[name="menu"]').forEach(input => { input.checked = preset.has(input.value); });
+    }
   }
   const photoInput = event.target.closest('[data-order-photo-camera],[data-order-photo-files]');
   if (photoInput) {
@@ -1497,6 +1727,7 @@ document.addEventListener('change', async event => {
     recalculatePurchase();
   }
   if (event.target.id === 'document-file' && event.target.files[0]) processDocumentImage(event.target.files[0]);
+  if (event.target.matches('.item-kind')) applyItemKindConstraints(event.target.closest('[data-order-item]'));
   if (event.target.closest('[data-order-item]')) recalculateOrderItems();
   if (event.target.closest('[data-purchase-item]') || event.target.closest('#purchase-form [name="vat"]')) recalculatePurchase();
   if (event.target.closest('[data-import-item]')) recalculateHartImport();
@@ -1509,7 +1740,7 @@ document.addEventListener('input', async event => {
   if (event.target.id === 'message-body') document.querySelector('#sms-count').textContent=event.target.value.length;
   if (event.target.closest('[data-order-item]')) recalculateOrderItems();
   if (event.target.closest('[data-import-item]')) recalculateHartImport();
-  if (event.target.id === 'orders-search') { const items=await api(`/orders?q=${encodeURIComponent(event.target.value)}`); document.querySelector('#orders-table').innerHTML=ordersTable(items); }
+  if (event.target.id === 'orders-search') { const items=await api(`/orders?q=${encodeURIComponent(event.target.value)}${state.ordersArchived?'&archived=1':''}`); document.querySelector('#orders-table').innerHTML=ordersTable(items); }
   if (event.target.id === 'global-search-input') {
     const result=document.querySelector('#search-results'); const q=event.target.value.trim();
     if(q.length<2){result.innerHTML='<div class="search-hint">Wpisz minimum 2 znaki.</div>';return;}
@@ -1528,7 +1759,7 @@ document.addEventListener('submit', async event => {
       event.target.reset();
       showApp();
       await loadBootstrap();
-      if (!routeAllowed((location.hash.slice(1) || 'dashboard').split('/')[0])) location.hash = '#orders';
+      if (!routeAllowed((location.hash.slice(1) || 'dashboard').split('/')[0])) location.hash = '#' + firstAllowedRoute();
       await navigate();
       return;
     }
@@ -1551,13 +1782,33 @@ document.addEventListener('submit', async event => {
     if (event.target.id === 'appointment-form') await submitForm(event.target, '/appointments');
     if (event.target.id === 'message-form') await submitForm(event.target, '/messages');
     if (event.target.id === 'inventory-form') await submitForm(event.target, '/inventory');
+    if (event.target.id === 'issue-stock-form') {
+      const form = event.target;
+      const orderId = form.elements.order_id.value;
+      const quantity = Math.round(Number(form.elements.quantity.value || 0));
+      const unitPrice = Number(form.elements.unit_price.value || 0);
+      if (!orderId || quantity <= 0) return toast('Wybierz zlecenie i podaj ilość (pełne sztuki)');
+      const order = await api(`/orders/${orderId}`);
+      const items = (order.items || []).map(it => ({
+        kind: it.kind, name: it.name, sku: it.sku, quantity: it.quantity,
+        unit_price: it.unit_price, purchase_item_id: it.purchase_item_id || '', notes: it.notes || '',
+      }));
+      items.push({ kind: 'part', name: form.dataset.name, sku: form.dataset.sku, quantity, unit_price: unitPrice });
+      await api(`/orders/${orderId}`, { method: 'PATCH', body: { items } });
+      closeModal(); toast(`Wydano ${quantity} szt. na ${order.number}`); await renderInventory();
+    }
     if (event.target.id === 'notification-settings-form') {
       const data = Object.fromEntries(new FormData(event.target));
       data.enabled = event.target.elements.enabled.checked;
       const result = await api('/admin/notification-settings', {method:'PATCH',body:data});
       toast(result.message); await renderAdmin();
     }
-    if (event.target.id === 'user-form') await submitForm(event.target, '/admin/users');
+    if (event.target.id === 'user-form') {
+      const data = Object.fromEntries(new FormData(event.target));
+      data.menu = [...event.target.querySelectorAll('input[name="menu"]:checked')].map(input => input.value);
+      const result = await api('/admin/users', {method:'POST', body:data});
+      closeModal(); toast(result.message); await loadBootstrap(); await renderAdmin();
+    }
     if (event.target.id === 'employee-form') await submitForm(event.target, '/admin/employees');
     if (event.target.id === 'invoice-form') await submitForm(event.target, '/invoices');
     if (event.target.id === 'purchase-form') {
@@ -1576,7 +1827,7 @@ document.addEventListener('submit', async event => {
         sale_price:Number(item.querySelector('.hart-sale-price')?.value || 0),
         allocations:[...item.querySelectorAll('[data-import-allocation]')].map(row=>({
           order_id:row.querySelector('.hart-order').value,
-          quantity:Number(row.querySelector('.hart-qty').value || 0),
+          quantity:Math.round(Number(row.querySelector('.hart-qty').value || 0)),
         })).filter(x=>x.order_id && x.quantity>0),
       }));
       const result = await api('/purchases/import/commit',{method:'POST',body:{xml:state.purchaseImport.xml,decisions}});
@@ -1586,6 +1837,7 @@ document.addEventListener('submit', async event => {
     if (event.target.id === 'user-edit-form') {
       const data = Object.fromEntries(new FormData(event.target));
       data.active = event.target.elements.active.checked;
+      data.menu = [...event.target.querySelectorAll('input[name="menu"]:checked')].map(input => input.value);
       if (!data.password) delete data.password;
       const result = await api(`/admin/users/${event.target.dataset.id}`, {method:'PATCH',body:data});
       closeModal(); toast(result.message); await renderAdmin();
@@ -1607,14 +1859,18 @@ document.addEventListener('submit', async event => {
     if (event.target.id === 'order-detail-form') {
       const data = Object.fromEntries(new FormData(event.target));
       ['consent_work','consent_test_drive','consent_price_change','consent_pickup'].forEach(name => data[name] = event.target.elements[name].checked);
-      data.items = [...event.target.querySelectorAll('[data-order-item]')].map(row => ({
-        kind: row.querySelector('.item-kind').value,
-        name: row.querySelector('.item-name').value,
-        sku: row.querySelector('.item-sku').value,
-        quantity: row.querySelector('.item-qty').value,
-        unit_price: row.querySelector('.item-price').value,
-        purchase_item_id: row.dataset.purchaseItemId || '',
-      }));
+      data.items = [...event.target.querySelectorAll('[data-order-item]')].map(row => {
+        const kind = row.querySelector('.item-kind').value;
+        const rawQty = Number(row.querySelector('.item-qty').value || 0);
+        return {
+          kind,
+          name: row.querySelector('.item-name').value,
+          sku: row.querySelector('.item-sku').value,
+          quantity: kind === 'part' ? Math.round(rawQty) : rawQty,
+          unit_price: row.querySelector('.item-price').value,
+          purchase_item_id: row.dataset.purchaseItemId || '',
+        };
+      });
       const result = await api(`/orders/${event.target.dataset.id}`, {method:'PATCH',body:data});
       closeModal(); toast(result.message); await navigate(state.route);
     }
